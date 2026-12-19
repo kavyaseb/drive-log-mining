@@ -1,0 +1,183 @@
+# Drive-log event mining
+
+Turning raw autonomous-driving telemetry into a queryable store, then finding the rare moments
+that matter: hard brakes, cut-ins, swerves, tailgating.
+
+[![CI](https://github.com/kavyaseb/drive-log-mining/actions/workflows/ci.yml/badge.svg)](https://github.com/kavyaseb/drive-log-mining/actions/workflows/ci.yml)
+
+## The problem
+
+A driving fleet logs thousands of hours, and almost all of it is uneventful. The value is in a tiny
+fraction: the cut-in, the hard brake, the moment a driver did something a model of normal driving
+would not expect. Nobody can afford to look at all of it, and nobody can afford to miss the
+interesting parts. This project asks: **of hours of real driving, which minutes should a human look
+at, and can the ranking be justified?**
+
+It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real highway driving from a
+2016 Honda Civic and a 2017 Toyota RAV4 (CAN bus, IMU, GNSS, video), in 2,019 one-minute segments.
+
+## Results so far
+
+| | |
+|---|---|
+| Data | 170 segments, 2.8 h of driving, 86 routes, both vehicles (50 Toyota, 120 Honda) |
+| Download | 428 MB fetched for 150 of them out of ~47 GB of zips, via HTTP Range reads (telemetry only, no video) |
+| Ingest | 9.67M rows into Bronze Parquet in 14.5 s, 0 quarantined; re-runs are no-ops |
+| Silver | 101,761 aligned 10 Hz rows in 1.5 s; CAN-derived and IMU deceleration line up with 0 ms lag on 7 of the 8 hardest brakes checked |
+| Events | 66 in 2.8 h: 20 cut-ins, 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²) |
+| Query | "every second above 60 mph with steering beyond 5°" over all 170 segments: 680 rows in ~0.2 s |
+| Tests | 26 pytest tests on synthetic data in the real on-disk format |
+
+Top events per type: [`reports/events.md`](reports/events.md). Data quality: [`reports/quality.md`](reports/quality.md).
+
+## Bugs the real data exposed
+
+The pipeline was first built against synthetic segments. Real data broke four assumptions:
+
+- **Phantom radar targets.** The Honda radar reports empty track slots as a target 258.64 m away,
+  dead centre in the lane. The "car ahead" was often that phantom, so the cut-in rule fired 41 times
+  on the Honda alone. Silver now ignores anything beyond 250 m; with radar flicker also filtered, 20
+  cut-ins remain, all genuine lead-car changes, still to be hand-checked.
+- **Multi-row timestamps.** Radar has one row per tracked object, spread over ~10 ms per scan; raw GNSS
+  has one row per satellite. Naive rate stats showed radar at 62,663 Hz, then 800 Hz with false gaps.
+  Rows are now grouped into scans: radar reads its true 20 Hz, and the only gap flagged is a real 2.65 s one.
+- **IMU frames differ per car.** Both IMUs are x forward, y right, z down, but against CAN-derived
+  acceleration the longitudinal axis is offset by −0.81 m/s² on the Toyota and −0.18 on the Honda
+  (mounting pitch). Yaw is stored as −gyro_z so left turns are positive, like steering.
+- **Different CAN rates.** Speed arrives at ~89 Hz on the Toyota and ~46 Hz on the Honda, so every
+  downstream step resamples onto one 10 Hz grid and records how stale each value is.
+
+The vehicle is identified from the radar's track addresses (0x210–0x21F for the Toyota,
+0x430–0x445 for the Honda), per dongle; see `catalog.VEHICLE_BY_RADAR`.
+
+## Architecture
+
+```
+ comma2k19 chunk zip (HF raw_data/Chunk_N.zip, ~9 GB)
+        │  HTTP Range reads: only processed_log/ is downloaded (~2.9 MB per segment)
+        ▼
+ data/raw/                    untouched comma2k19 folders: Chunk_N/<dongle>|<start>/<seg>/processed_log/...
+        │  drivelog ingest    content-hash ledger → idempotent, restartable
+        ▼                     bad signals → quarantine table with a reason code
+ data/bronze/signals/         Bronze: one Parquet file per (signal, segment), zstd, native rates
+   signal=CAN.speed/…           columns: route_id, segment_num, t, v0..vN
+   signal=CAN.radar/…           (radar: one row per track per 20 Hz scan)
+        │  drivelog silver    input fingerprint → idempotent
+        ▼
+ data/silver/vehicle_state_10hz/   Silver: one aligned 10 Hz table per segment
+   speed, accel, IMU ax/ay, steering + rate, yaw rate, radar lead distance + rel speed, ages
+        │  drivelog detect    rules in one CONFIG dict, fingerprinted → idempotent
+        ▼
+ data/gold/events/            Gold: one Parquet file of events per segment (event_id, type, start/end,
+                              severity, peak values, vehicle, detector_version)
+        │
+        ▼
+ planned: hand labels · model scores      ← ML ranking (M5), LLM text-to-SQL (M6)
+
+ data/catalog.duckdb          ingest_ledger · quarantine · signal_stats
+                              routes (vehicle per route, from radar addresses)
+                              sig_* views over Bronze, vehicle_state (as-of join), vehicle_state_10hz, events
+ reports/quality.md           drivelog report
+ reports/events.md            drivelog detect
+```
+
+## Key design decisions
+
+- **Signals are discovered, not hard-coded.** Any folder under `processed_log/` with a `t` and a
+  `value` file is a signal. The two vehicles have different CAN sets; a third would just show up.
+- **Idempotent and restartable.** Each segment's content is hashed. Unchanged segments are
+  skipped, changed ones are rewritten. Parquet files are written atomically and a segment enters
+  the ledger only after all its signals are written, so a crash mid-run is fixed by re-running.
+- **Quarantine, never silent drops.** A truncated file, a length mismatch or time running
+  backwards quarantines *that signal* with a reason code. The rest of the segment still loads.
+- **Multi-row signals are handled as scans.** Radar has one row per track, and the tracks of
+  one scan arrive spread over ~10 ms; raw GNSS has one row per satellite. Rates and gaps are
+  computed per scan, so radar reads 20 Hz instead of a phantom 800 Hz with false gaps.
+- **Alignment is explicit and measurable.** `vehicle_state` uses a DuckDB `ASOF JOIN` (latest
+  steering sample at or before each speed sample) and exposes `steer_age_s`, so
+  `queries/alignment_check.sql` can prove how stale the joined values are instead of assuming.
+- **Bronze / Silver / Gold, each idempotent.** Bronze keeps sensors at native rates; Silver aligns
+  them on a 10 Hz grid with per-signal age columns; Gold holds events with deterministic IDs. Each
+  stage fingerprints its inputs (and Gold its rule config) and skips unchanged segments.
+- **Rules are data.** Every detector threshold lives in one `CONFIG` dict in `drivelog/detect.py`,
+  and changing it re-runs detection.
+
+## Quick start
+
+```bash
+git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
+pip install -e '.[dev]'
+pytest                                  # 26 tests, ~8 s, no network needed
+
+# 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
+drivelog --data data-synth synth --routes 4 --segments 5
+drivelog --data data-synth ingest
+drivelog --data data-synth query queries/fast_and_turning.sql
+drivelog --data data-synth silver --check 4
+drivelog --data data-synth detect
+
+# 2) Real data: telemetry only, without the ~9 GB downloads
+drivelog fetch --chunk 1 --max-segments 20
+for c in 2 4 6 8 10; do drivelog fetch --chunk $c --max-segments 30 --per-route 3; done   # ~430 MB, ~4 min
+drivelog ingest
+drivelog query queries/fast_and_turning.sql
+drivelog query queries/alignment_check.sql
+drivelog report                         # -> reports/quality.md
+drivelog silver --check 10              # 10 Hz Silver + CAN/IMU alignment on the hardest brakes
+drivelog detect                         # -> data/gold/events, events view, reports/events.md
+drivelog query "SELECT vehicle, event_type, count(*) FROM events GROUP BY ALL ORDER BY ALL"
+drivelog query "SELECT signal, count(*) FROM signal_stats GROUP BY 1"
+```
+
+`fetch --max-segments 0` takes every segment in the chunk. If Range requests are refused, download
+the zip yourself and pass `--source /path/to/Chunk_1.zip`; the same code reads it locally.
+
+## Project layout
+
+```
+drivelog/
+  config.py    paths and the chunk URL
+  layout.py    comma2k19 folder layout: segments, route ids, signal discovery
+  fetch.py     extract telemetry from a chunk zip over HTTP Range requests (or a local zip)
+  ingest.py    raw → Bronze Parquet, ledger, quarantine, per-signal stats
+  silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
+  detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
+  catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events)
+  quality.py   data-quality report
+  synth.py     synthetic segments in the real format, for tests and dry runs
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | query | report`
+queries/       SQL you can run with `drivelog query <file>`
+tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP
+```
+
+## Roadmap
+
+| # | Milestone | Done when | Status |
+|---|---|---|---|
+| 1 | **Load real data into Parquet + DuckDB** | `fetch` + `ingest` load real segments; re-run is a no-op; quality report written | **Done.** 170 segments (2.8 h) from chunks 1, 2, 4, 6, 8, 10, both cars: 485 MB downloaded of ~56 GB of zips, 9.7M rows ingested, 0 quarantined |
+| 2 | **Silver: aligned 10 Hz vehicle state** | Per segment: speed, accel (CAN speed derivative and IMU), steering + steering rate, yaw rate (gyro), lead distance + relative speed + track (radar), each with its age; alignment checked on hard brakes seen in both CAN speed and IMU | **Done.** 101,761 rows from 170 segments in 1.5 s. CAN accel vs IMU ax: corr 0.82 (Toyota), 0.86 (Honda); cross-correlation lag 0 ms on 7 of the 8 hardest Toyota brakes. Radar lead present 81% of the time on both cars |
+| 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v2 rules, untuned).** `drivelog detect`: 66 events in 2.8 h (23/h), 2.5 s. Next: measure precision against hand labels (M4) |
+| 4 | Hand labels | A small labelling CLI shows each candidate's signal summary and asks y/n + note; ~100 events labelled; rule precision measured | Not started |
+| 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | Not started |
+| 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | Not started |
+| 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
+| 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | Not started |
+
+## Honest limits
+
+- **Small sample.** 2.8 h of 33; one dongle per car; mostly California highway and commute driving.
+- **Untuned rules.** Thresholds are reasonable guesses, not fitted. Precision and recall need the hand
+  labels of M4. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
+- **Lane changes are under-detected** (11 in 2.8 h): the yaw-based rule is strict to avoid curves.
+- **Radar lane assignment is crude.** The lead is the nearest track within 1.5 m laterally, with no
+  road-curvature correction.
+- **No video.** Events are found from telemetry only and have not been checked against footage yet.
+
+## Data and license
+
+Data: [comma2k19](https://github.com/commaai/comma2k19) by comma.ai, MIT-licensed. This repository
+contains no dataset files; `drivelog fetch` downloads telemetry from the dataset's Hugging Face mirror.
+
+Code: MIT, see [LICENSE](LICENSE).

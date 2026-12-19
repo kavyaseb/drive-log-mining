@@ -1,0 +1,18 @@
+# data (downloaded or generated), never committed
+data/
+data-*/
+*.duckdb
+*.duckdb.wal
+*.duckdb.*
+
+# reports: the two showcase reports are committed, local logs are not
+reports/*
+!reports/events.md
+!reports/quality.md
+
+# python / tooling
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
