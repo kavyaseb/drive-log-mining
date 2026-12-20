@@ -5,6 +5,9 @@
   ingest  raw folders -> Bronze Parquet + DuckDB catalog (idempotent)
   silver  Bronze -> aligned 10 Hz vehicle state per segment (idempotent)
   detect  Silver -> Gold events (hard brake, lane change, swerve, cut-in, tailgating)
+  candidates  pick events, near misses and random windows to hand-label (+ plots)
+  label   hand-label candidates (resumable)
+  evaluate  rule precision/recall from the labels -> reports/rule_eval.md
   query   run SQL (or a .sql file) against the catalog
   report  write the data-quality report
 """
@@ -78,6 +81,48 @@ def cmd_detect(args):
     print(f"-- report written to {out}", file=sys.stderr)
 
 
+def cmd_candidates(args):
+    from .catalog import connect
+    from .label import CANDIDATE_FIELDS, build_candidates, plot_all, write_csv
+    p = _paths(args)
+    con = connect(p.catalog, read_only=True)
+    cands = build_candidates(con, p.silver, n=args.n, seed=args.seed)
+    write_csv(Path(args.labels) / "candidates.csv", cands, CANDIDATE_FIELDS)
+    counts = {}
+    for c in cands:
+        counts[c["source"]] = counts.get(c["source"], 0) + 1
+    print(f"{len(cands)} candidates -> {Path(args.labels) / 'candidates.csv'}  " + "  ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    if not args.no_plots:
+        try:
+            t0 = time.perf_counter()
+            made = plot_all(con, cands, Path(args.labels) / "plots", force=args.force_plots)
+            print(f"{made} plots written to {Path(args.labels) / 'plots'} in {time.perf_counter() - t0:.1f}s")
+        except ImportError:
+            print("matplotlib not installed; skip plots or pip install -e '.[label]'", file=sys.stderr)
+
+
+def cmd_label(args):
+    from .catalog import connect
+    from .label import run_labelling
+    p = _paths(args)
+    con = connect(p.catalog, read_only=True)
+    lab = Path(args.labels)
+    s = run_labelling(con, lab / "candidates.csv", lab / "labels.csv", lab / "plots",
+                      opener=None if args.no_open else args.opener, redo=args.redo)
+    print(f"\nlabelled {s['labelled']} this session; {s['remaining']} candidates still unlabelled")
+
+
+def cmd_evaluate(args):
+    from .label import evaluate, evaluation_report, read_csv
+    lab = Path(args.labels)
+    md = evaluation_report(evaluate(read_csv(lab / "candidates.csv"), read_csv(lab / "labels.csv")))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md)
+    print(md)
+    print(f"-- written to {out}", file=sys.stderr)
+
+
 def cmd_query(args):
     from .catalog import connect
     sql = Path(args.sql).read_text() if args.sql.endswith(".sql") else args.sql
@@ -135,6 +180,23 @@ def main(argv=None):
     d.add_argument("--force", action="store_true", help="re-detect even if inputs and config are unchanged")
     d.add_argument("--out", default="reports/events.md")
     d.add_argument("-v", "--verbose", action="store_true")
+
+    c = sub.add_parser("candidates"); c.set_defaults(fn=cmd_candidates)
+    c.add_argument("--n", type=int, default=100, help="total candidates (all events + ~20%% near misses + random windows)")
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--labels", default="labels", help="labels folder (default ./labels)")
+    c.add_argument("--no-plots", action="store_true")
+    c.add_argument("--force-plots", action="store_true", help="redraw plots that already exist")
+
+    lb = sub.add_parser("label"); lb.set_defaults(fn=cmd_label)
+    lb.add_argument("--labels", default="labels")
+    lb.add_argument("--no-open", action="store_true", help="don't open each plot")
+    lb.add_argument("--opener", default="open" if sys.platform == "darwin" else "xdg-open", help="command that opens a PNG")
+    lb.add_argument("--redo", metavar="ID", help="relabel one candidate")
+
+    ev = sub.add_parser("evaluate"); ev.set_defaults(fn=cmd_evaluate)
+    ev.add_argument("--labels", default="labels")
+    ev.add_argument("--out", default="reports/rule_eval.md")
 
     q = sub.add_parser("query"); q.set_defaults(fn=cmd_query)
     q.add_argument("sql", help="SQL text or path to a .sql file")

@@ -26,7 +26,7 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Silver | 101,761 aligned 10 Hz rows in 1.5 s; CAN-derived and IMU deceleration line up with 0 ms lag on 7 of the 8 hardest brakes checked |
 | Events | 66 in 2.8 h: 20 cut-ins, 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²) |
 | Query | "every second above 60 mph with steering beyond 5°" over all 170 segments: 680 rows in ~0.2 s |
-| Tests | 26 pytest tests on synthetic data in the real on-disk format |
+| Tests | 30 pytest tests on synthetic data in the real on-disk format |
 
 Top events per type: [`reports/events.md`](reports/events.md). Data quality: [`reports/quality.md`](reports/quality.md).
 
@@ -108,8 +108,8 @@ The vehicle is identified from the radar's track addresses (0x210–0x21F for th
 git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
-pip install -e '.[dev]'
-pytest                                  # 26 tests, ~8 s, no network needed
+pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
+pytest                                  # 30 tests, ~10 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
@@ -144,13 +144,35 @@ drivelog/
   ingest.py    raw → Bronze Parquet, ledger, quarantine, per-signal stats
   silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
   detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
+  label.py     labelling candidates, plots, the labelling loop, and rule evaluation
   catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events)
   quality.py   data-quality report
   synth.py     synthetic segments in the real format, for tests and dry runs
-  cli.py       `drivelog synth | fetch | ingest | silver | detect | query | report`
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | evaluate | query | report`
 queries/       SQL you can run with `drivelog query <file>`
+labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
 tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP
 ```
+
+## Labelling
+
+Rules are only as good as their precision, so every detected event gets a human look, along with
+moments just under each threshold (to find what the rules miss) and random calm windows.
+
+```bash
+drivelog candidates --n 100 --seed 0     # labels/candidates.csv + one plot per candidate in labels/plots/
+drivelog label                           # resumable; --no-open to skip opening plots, --redo <id> to relabel
+drivelog evaluate                        # -> reports/rule_eval.md (works on partial labels)
+```
+
+Each plot shows ±8 s around the candidate: speed, CAN vs IMU acceleration, steering and steering rate,
+yaw rate, and lead distance with time headway, with the candidate span shaded. For each candidate the
+CLI asks: real event? (y/n/skip/quit), true type (or `other` / `sensor_glitch`), severity 1–3, and a
+note. Answers are appended to `labels/labels.csv`; the latest answer per candidate wins.
+
+`drivelog evaluate` gives precision per rule with Wilson 95% intervals, recall estimated from near-miss
+and random candidates labelled as real (an upper bound, since only the candidate pool is searched), a
+confusion table of detected vs true type, and the list of sensor glitches.
 
 ## Roadmap
 
@@ -159,7 +181,7 @@ tests/         pytest: layout, idempotency, quarantine, crash/restart, radar sca
 | 1 | **Load real data into Parquet + DuckDB** | `fetch` + `ingest` load real segments; re-run is a no-op; quality report written | **Done.** 170 segments (2.8 h) from chunks 1, 2, 4, 6, 8, 10, both cars: 485 MB downloaded of ~56 GB of zips, 9.7M rows ingested, 0 quarantined |
 | 2 | **Silver: aligned 10 Hz vehicle state** | Per segment: speed, accel (CAN speed derivative and IMU), steering + steering rate, yaw rate (gyro), lead distance + relative speed + track (radar), each with its age; alignment checked on hard brakes seen in both CAN speed and IMU | **Done.** 101,761 rows from 170 segments in 1.5 s. CAN accel vs IMU ax: corr 0.82 (Toyota), 0.86 (Honda); cross-correlation lag 0 ms on 7 of the 8 hardest Toyota brakes. Radar lead present 81% of the time on both cars |
 | 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v2 rules, untuned).** `drivelog detect`: 66 events in 2.8 h (23/h), 2.5 s. Next: measure precision against hand labels (M4) |
-| 4 | Hand labels | A small labelling CLI shows each candidate's signal summary and asks y/n + note; ~100 events labelled; rule precision measured | Not started |
+| 4 | **Hand labels** | A labelling CLI shows each candidate's plot and summary and records real/not, true type, severity and a note; ~100 candidates labelled; precision and recall per rule | **Tool built, labelling in progress.** 100 candidates (66 events, 20 near misses, 14 random windows) with plots; `drivelog evaluate` reports on partial labels |
 | 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | Not started |
 | 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | Not started |
 | 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
@@ -168,8 +190,9 @@ tests/         pytest: layout, idempotency, quarantine, crash/restart, radar sca
 ## Honest limits
 
 - **Small sample.** 2.8 h of 33; one dongle per car; mostly California highway and commute driving.
-- **Untuned rules.** Thresholds are reasonable guesses, not fitted. Precision and recall need the hand
-  labels of M4. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
+- **Untuned rules.** Thresholds are reasonable guesses, not fitted. Precision and recall wait on the
+  hand labels of M4. The top cut-in looks suspect: on a curve the previous "lead" was a car 205 m away
+  and the new one is pulling away, which a lane assignment without curvature correction can produce. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
 - **Lane changes are under-detected** (11 in 2.8 h): the yaw-based rule is strict to avoid curves.
 - **Radar lane assignment is crude.** The lead is the nearest track within 1.5 m laterally, with no
   road-curvature correction.
