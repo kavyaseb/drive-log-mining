@@ -209,7 +209,7 @@ def key_numbers(w: dict, t0: float, t1: float) -> dict:
 
 
 def summary(c: dict, k: dict) -> str:
-    guess = c["event_type"] or "(none: random window)"
+    guess = c["event_type"] or ("(none: random window)" if c["source"] == "random" else "(no rule fired)")
     return (f"{c['source']:9s} {guess:15s} {c['vehicle']:11s} {c['route_id']}/{c['segment_num']}  "
             f"t={float(c['t_start']):.1f}..{float(c['t_end']):.1f}\n"
             f"  max {_f(k['max_mph'])} mph | min accel {_f(k['min_accel'], 2)} m/s2 | max steer rate {_f(k['max_steer_rate'])} deg/s | "
@@ -250,7 +250,7 @@ def plot_candidate(con, c: dict, out: Path) -> Path:
     axes[2].axhline(0, color="0.5", lw=0.6)
     axes[3].axhline(0, color="0.5", lw=0.6)
     axes[-1].set_xlabel("seconds from candidate start (shaded = candidate span)")
-    guess = c["event_type"] or "random window"
+    guess = c["event_type"] or ("random window" if c["source"] == "random" else f"{c['source']} (no rule fired)")
     fig.suptitle(f"{c['candidate_id']}  {c['source']}: {guess}  ({c['vehicle']})\n"
                  f"{c['route_id']}/{c['segment_num']}  t={t0:.1f}  |  max {_f(k['max_mph'])} mph, min accel {_f(k['min_accel'], 2)}, "
                  f"steer rate {_f(k['max_steer_rate'])}, lead {_f(k['min_lead'])} m, headway {_f(k['min_headway'], 2)} s",
@@ -361,7 +361,7 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, (c - h) / d), min(1.0, (c + h) / d))
 
 
-def evaluate(candidates: list[dict], labels: list[dict]) -> dict:
+def evaluate(candidates: list[dict], labels: list[dict], current_ids: set | None = None) -> dict:
     lab = latest_labels(labels)
     rows = [(c, lab[c["candidate_id"]]) for c in candidates if c["candidate_id"] in lab]
     real = lambda l: l["is_event"] in ("1", 1, True)
@@ -385,6 +385,20 @@ def evaluate(candidates: list[dict], labels: list[dict]) -> dict:
         res["confusion"][key] = res["confusion"].get(key, 0) + 1
         if l["true_type"] == "sensor_glitch":
             res["glitches"].append((c["candidate_id"], f"{c['route_id']}/{c['segment_num']}", c["t_start"], c["event_type"], l["note"]))
+    # the candidate pool is frozen at the detector version that built it; when the rules have
+    # changed since, show how precision moves for the events the current rules still flag
+    res["current"] = {}
+    if current_ids is not None:
+        for t in EVENT_TYPES:
+            det = [(c, l) for c, l in rows if c["source"] == "event" and c["event_type"] == t]
+            keep = [(c, l) for c, l in det if c["candidate_id"] in current_ids]
+            if len(keep) == len(det):
+                continue
+            tp = sum(1 for c, l in keep if real(l) and l["true_type"] == t)
+            dropped_real = sum(1 for c, l in det if c["candidate_id"] not in current_ids and real(l) and l["true_type"] == t)
+            res["current"][t] = {"kept": len(keep), "dropped": len(det) - len(keep), "tp": tp,
+                                 "precision": tp / len(keep) if keep else float("nan"),
+                                 "precision_ci": wilson(tp, len(keep)), "dropped_real": dropped_real}
     rnd = [(c, l) for c, l in rows if c["source"] == "random"]
     hits = sum(1 for c, l in rnd if real(l))
     res["random"] = {"labelled": len(rnd), "with_event": hits, "ci": wilson(hits, len(rnd))}
@@ -412,6 +426,13 @@ def evaluation_report(res: dict) -> str:
         "Recall is estimated from the candidate pool only: misses are near-miss, random or other-rule candidates "
         "labelled as this type, so it is an upper bound on true recall. Intervals are Wilson 95%.\n",
         _md_table(rules, ["rule", "labelled", "true positives", "precision", "95% CI", "missed", "recall", "95% CI"]),
+        *([] if not res.get("current") else [
+            "## Rules changed since the candidates were drawn\n",
+            "Labelled events the current rules no longer flag are 'dropped'. A good change drops false alarms "
+            "(dropped real = 0) and raises precision on what is kept.\n",
+            _md_table([(t, r["kept"], r["dropped"], r["dropped_real"], pct(r["precision"]), ci(r["precision_ci"]))
+                       for t, r in res["current"].items()],
+                      ["rule", "kept", "dropped", "dropped but real", "precision (kept)", "95% CI"])]),
         "## Confusion: what the rule said vs what the labeller saw\n",
         _md_table(conf, ["detected \\ true"] + truths) if conf else "_no labels yet_\n",
         "## Random windows\n",

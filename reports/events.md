@@ -1,12 +1,12 @@
 # Event report
 
-Driving in Silver: **169.6 min** (2.83 h); above 30 mph: 114.9 min. Detector version 2.
+Driving in Silver: **169.6 min** (2.83 h); above 30 mph: 114.9 min. Detector version 3.
 
 ## Events per type
 
 | type | events | per hour | total s | median severity | max severity |
 |---|---|---|---|---|---|
-| cut_in | 20 | 7.10 | 60.00 | 51.88 | 176.56 |
+| cut_in | 3 | 1.10 | 9.00 | 32.38 | 35.56 |
 | hard_brake | 4 | 1.40 | 10.60 | 3.89 | 4.21 |
 | lane_change | 11 | 3.90 | 49.90 | 1.89 | 4.82 |
 | moderate_brake | 6 | 2.10 | 7.40 | 2.82 | 2.99 |
@@ -17,7 +17,7 @@ Driving in Silver: **169.6 min** (2.83 h); above 30 mph: 114.9 min. Detector ver
 
 | type | honda_civic | toyota_rav4 |
 |---|---|---|
-| cut_in | 20 | 0 |
+| cut_in | 3 | 0 |
 | hard_brake | 4 | 0 |
 | lane_change | 8 | 3 |
 | moderate_brake | 4 | 2 |
@@ -27,7 +27,7 @@ Driving in Silver: **169.6 min** (2.83 h); above 30 mph: 114.9 min. Detector ver
 | vehicle | minutes | events |
 |---|---|---|
 | toyota_rav4 | 50.00 | 19 |
-| honda_civic | 119.60 | 47 |
+| honda_civic | 119.60 | 30 |
 
 ## Brake thresholds
 
@@ -41,11 +41,9 @@ Tailgating episodes cover 101 s, 1.5% of time above 30 mph.
 
 | segment | vehicle | t_start | dur s | severity | max mph | min accel | max steer rate | min lead m | min headway s |
 |---|---|---|---|---|---|---|---|---|---|
-| 99c94dc769b5d96e|2018-11-13--10-09-22/38 | honda_civic | 40938.20 | 3.00 | 176.56 | 76.00 | -0.09 | 1.20 | 28.60 | 0.84 |
-| 99c94dc769b5d96e|2018-08-17--09-18-11/51 | honda_civic | 647321.70 | 3.00 | 116.38 | 33.10 | -0.83 | 30.30 | 9.00 | 0.61 |
-| 99c94dc769b5d96e|2018-07-12--18-23-15/15 | honda_civic | 367334.20 | 3.00 | 98.56 | 41.10 | -1.65 | 25.90 | 17.20 | 0.94 |
-| 99c94dc769b5d96e|2018-09-18--11-30-46/11 | honda_civic | 399773.50 | 3.00 | 88.75 | 66.40 | 0.70 | 6.30 | 22.20 | 0.82 |
-| 99c94dc769b5d96e|2018-11-13--21-14-19/3 | honda_civic | 20806.80 | 3.00 | 85.13 | 46.20 | -0.06 | 1.40 | 28.80 | 1.40 |
+| 99c94dc769b5d96e|2018-06-24--12-20-02/20 | honda_civic | 1572.70 | 3.00 | 35.56 | 72.60 | -0.58 | 7.60 | 21.40 | 0.67 |
+| 99c94dc769b5d96e|2018-09-19--16-09-16/7 | honda_civic | 8524.50 | 3.00 | 32.38 | 39.90 | -1.73 | 8.50 | 14.10 | 0.93 |
+| 99c94dc769b5d96e|2018-11-08--08-43-22/40 | honda_civic | 44887.10 | 3.00 | 23.63 | 47.50 | -0.45 | 5.20 | 27.60 | 1.32 |
 
 ## Top 5: hard_brake
 
@@ -64,7 +62,7 @@ Tailgating episodes cover 101 s, 1.5% of time above 30 mph.
 | b0c9d2329ad1606b|2018-09-23--23-24-40/2 | toyota_rav4 | 993.70 | 5.00 | 2.51 | 43.40 | -0.40 | 22.20 |  |  |
 | b0c9d2329ad1606b|2018-07-30--13-44-30/10 | toyota_rav4 | 13026.80 | 4.10 | 2.19 | 68.00 | -1.92 | 10.70 | 9.90 | 0.34 |
 | 99c94dc769b5d96e|2018-11-09--20-49-26/2 | honda_civic | 13101.70 | 4.90 | 2.14 | 45.90 | -0.04 | 10.80 | 39.70 | 2.17 |
-| 99c94dc769b5d96e|2018-07-02--09-20-11/29 | honda_civic | 250278.70 | 5.60 | 1.89 | 69.30 | -0.15 | 8.80 | 50.30 | 1.66 |
+| 99c94dc769b5d96e|2018-06-09--19-18-40/30 | honda_civic | 26935.60 | 4.90 | 1.89 | 66.90 | 0.12 | 18.00 | 154.00 | 5.41 |
 
 ## Top 5: moderate_brake
 

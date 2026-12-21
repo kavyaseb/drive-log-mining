@@ -31,6 +31,12 @@ Rules (every threshold lives in CONFIG):
                   lead for >= 1 s; at most one cut-in per 3 s. Window = 3 s from the
                   switch. severity = distance drop, m. A car cutting into an empty lane
                   (no previous lead) is not caught.
+                  Plausibility (v3, after reviewing real false alarms): the previous lead
+                  was < 80 m away (radar lane assignment of far targets is unreliable);
+                  the new lead is closing or matching speed (mean lead_rel_speed over the
+                  first 1 s < +0.5 m/s; a car that pulls away was usually already there in
+                  the next lane); and |yaw rate| < 3 deg/s from 2 s before to 1 s after
+                  (on curves the radar's lane picture slips).
   tailgating      time headway (lead_dist / speed) < 0.8 s sustained >= 3 s at > 30 mph;
                   dips shorter than 1 s merge. severity = 1 / min headway (1/s), so
                   higher means closer.
@@ -54,7 +60,7 @@ import pyarrow.parquet as pq
 from .ingest import write_parquet_atomic
 from .silver import TABLE as SILVER_TABLE
 
-DETECTOR_VERSION = "2"
+DETECTOR_VERSION = "3"
 MPS_TO_MPH = 2.236936
 DT = 0.1
 
@@ -66,7 +72,8 @@ CONFIG = {
                     "lateral_m": (1.5, 7.0)},
     "swerve": {"min_mph": 40, "rate_dps": 25.0, "baseline_s": 3.0, "excursion_deg": 1.5, "max_s": 1.5},
     "cut_in": {"min_mph": 25, "drop_m": 10.0, "max_new_m": 30.0, "prev_within_s": 0.5, "new_track_s": 3.0,
-               "persist_s": 1.0, "window_s": 3.0},
+               "persist_s": 1.0, "window_s": 3.0,
+               "max_prev_m": 80.0, "max_rel_mps": 0.5, "rel_avg_s": 1.0, "max_yaw_dps": 3.0, "yaw_before_s": 2.0},
     "tailgating": {"min_mph": 30, "headway_s": 0.8, "min_s": 3.0, "merge_s": 1.0},
 }
 
@@ -222,12 +229,15 @@ def detect_swerves(steer: np.ndarray, rate: np.ndarray, speed: np.ndarray, lane_
     return out
 
 
-def detect_cut_ins(dist: np.ndarray, track: np.ndarray, speed: np.ndarray, lane_changes: list[tuple]) -> list[tuple]:
+def detect_cut_ins(dist: np.ndarray, track: np.ndarray, speed: np.ndarray, lane_changes: list[tuple],
+                   rel: np.ndarray | None = None, yaw: np.ndarray | None = None) -> list[tuple]:
     c = CONFIG["cut_in"]
     back = int(round(c["prev_within_s"] / DT))
     fresh = int(round(c["new_track_s"] / DT))
     hold = int(round(c["persist_s"] / DT))
     win = int(round(c["window_s"] / DT))
+    ravg = max(1, int(round(c["rel_avg_s"] / DT)))
+    yb = int(round(c["yaw_before_s"] / DT))
     out = []
     n = dist.size
     last = -10 ** 9
@@ -249,6 +259,17 @@ def detect_cut_ins(dist: np.ndarray, track: np.ndarray, speed: np.ndarray, lane_
             continue
         if any(la <= i < lb for _, la, lb, _ in lane_changes):
             continue
+        if pd >= c["max_prev_m"]:
+            continue
+        if rel is not None:
+            r = rel[i:i + ravg]
+            r = r[np.isfinite(r)]
+            if r.size and float(np.mean(r)) >= c["max_rel_mps"]:
+                continue
+        if yaw is not None:
+            y = np.abs(yaw[max(0, i - yb):i + ravg])
+            if np.any(y[np.isfinite(y)] >= c["max_yaw_dps"]):
+                continue
         out.append(("cut_in", i, min(n, i + win), float(pd - dist[i])))
         last = i
     return out
@@ -289,7 +310,7 @@ def detect_segment(tbl: pa.Table, vehicle: str) -> pa.Table:
     lcs = detect_lane_changes(yaw, speed)
     found += lcs
     found += detect_swerves(steer, rate, speed, lcs)
-    found += detect_cut_ins(dist, track, speed, lcs)
+    found += detect_cut_ins(dist, track, speed, lcs, col("lead_rel_speed"), yaw)
     found += detect_tailgating(headway, speed)
 
     rows = {name: [] for name, _ in FIELDS}

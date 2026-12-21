@@ -72,3 +72,24 @@ def test_events_report(raw, paths):
     _all(raw, paths)
     md = build_events_report(connect(paths.catalog))
     assert "## Events per type" in md and "hard_brake" in md and "Top 5: cut_in" in md
+
+
+def _cut_in_arrays(prev_m=40.0, new_m=20.0, rel=-1.0, yaw=0.0):
+    import numpy as np
+    n = 100
+    dist = np.r_[np.full(50, prev_m), np.full(50, new_m)]
+    track = np.r_[np.full(50, 530.0), np.full(50, 531.0)]
+    speed = np.full(n, 25.0)
+    return dist, track, speed, np.full(n, rel), np.full(n, yaw)
+
+
+def test_cut_in_plausibility_filters():
+    from drivelog.detect import detect_cut_ins
+    d, tr, sp, rel, yaw = _cut_in_arrays()
+    assert len(detect_cut_ins(d, tr, sp, [], rel, yaw)) == 1          # a closing car from 40 m to 20 m
+    d, tr, sp, rel, yaw = _cut_in_arrays(prev_m=205.0)
+    assert detect_cut_ins(d, tr, sp, [], rel, yaw) == []              # previous "lead" too far to trust
+    d, tr, sp, rel, yaw = _cut_in_arrays(rel=3.0)
+    assert detect_cut_ins(d, tr, sp, [], rel, yaw) == []              # new car pulls away: it was already there
+    d, tr, sp, rel, yaw = _cut_in_arrays(yaw=4.0)
+    assert detect_cut_ins(d, tr, sp, [], rel, yaw) == []              # on a curve

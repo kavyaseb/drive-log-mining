@@ -1,0 +1,11 @@
+candidate_id,source,event_type,route_id,segment_num,vehicle,t_start,t_end
+srp_f8b0ca4dc97d,surprise,,99c94dc769b5d96e|2018-09-03--15-07-21,6,honda_civic,1232287.7,1232292.7
+srp_fd9ee5bc4d76,surprise,,b0c9d2329ad1606b|2018-11-03--15-33-09,4,toyota_rav4,18068.3,18073.3
+srp_fcc4e0ee78bf,surprise,,99c94dc769b5d96e|2018-09-19--14-14-47,1,honda_civic,1294.4,1299.4
+srp_04227c64daa4,surprise,,b0c9d2329ad1606b|2018-11-03--15-05-15,5,toyota_rav4,16442.5,16447.5
+srp_1d6e862e1959,surprise,,99c94dc769b5d96e|2018-07-12--16-42-23,9,honda_civic,360928.1,360933.1
+srp_6c781dd314c1,surprise,,99c94dc769b5d96e|2018-06-12--18-52-46,0,honda_civic,43.9,48.9
+srp_77fb5f762c31,surprise,,99c94dc769b5d96e|2018-07-12--18-23-15,13,honda_civic,367216.7,367221.7
+srp_ef68d10ea91b,surprise,,b0c9d2329ad1606b|2018-09-23--23-24-40,2,toyota_rav4,972.4,977.4
+srp_12d9f42e3e19,surprise,,99c94dc769b5d96e|2018-10-06--10-19-44,5,honda_civic,936148.1,936153.1
+srp_f9a959832e92,surprise,,b0c9d2329ad1606b|2018-08-03--10-35-16,14,toyota_rav4,2208.7,2213.7

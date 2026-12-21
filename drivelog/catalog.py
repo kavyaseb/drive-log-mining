@@ -104,6 +104,11 @@ def refresh_views(con: duckdb.DuckDBPyConnection, bronze: Path) -> list[str]:
         glob = (gold / "*.parquet").resolve().as_posix()
         con.execute(f"CREATE OR REPLACE VIEW events AS SELECT * FROM read_parquet('{glob}')")
         created.append("events")
+    surprise = Path(bronze).parent / "gold" / "surprise"
+    if surprise.exists() and any(surprise.glob("*.parquet")):
+        glob = (surprise / "*.parquet").resolve().as_posix()
+        con.execute(f"CREATE OR REPLACE VIEW surprise AS SELECT * FROM read_parquet('{glob}')")
+        created.append("surprise")
     # Silver lives next to Bronze: <data>/silver/vehicle_state_10hz/*.parquet
     silver = Path(bronze).parent / "silver" / "vehicle_state_10hz"
     if silver.exists() and any(silver.glob("*.parquet")):

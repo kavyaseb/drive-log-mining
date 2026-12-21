@@ -24,11 +24,12 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Download | 428 MB fetched for 150 of them out of ~47 GB of zips, via HTTP Range reads (telemetry only, no video) |
 | Ingest | 9.67M rows into Bronze Parquet in 14.5 s, 0 quarantined; re-runs are no-ops |
 | Silver | 101,761 aligned 10 Hz rows in 1.5 s; CAN-derived and IMU deceleration line up with 0 ms lag on 7 of the 8 hardest brakes checked |
-| Events | 66 in 2.8 h: 20 cut-ins, 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²) |
+| Events | 49 in 2.8 h: 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²), 3 cut-ins (down from 20 after the v3 plausibility checks) |
+| Surprise model | Isolation forest per car over 8,486 one-second windows in ~6 s. 30% of its top 20 seconds overlap a rule event (base rate 4%); its top unflagged seconds are mostly sharp low-speed turns, plus a hard launch from a stop and a radar lock on a stationary object |
 | Query | "every second above 60 mph with steering beyond 5°" over all 170 segments: 680 rows in ~0.2 s |
-| Tests | 30 pytest tests on synthetic data in the real on-disk format |
+| Tests | 33 pytest tests on synthetic data in the real on-disk format |
 
-Top events per type: [`reports/events.md`](reports/events.md). Data quality: [`reports/quality.md`](reports/quality.md).
+Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
 
 ## Bugs the real data exposed
 
@@ -37,7 +38,10 @@ The pipeline was first built against synthetic segments. Real data broke four as
 - **Phantom radar targets.** The Honda radar reports empty track slots as a target 258.64 m away,
   dead centre in the lane. The "car ahead" was often that phantom, so the cut-in rule fired 41 times
   on the Honda alone. Silver now ignores anything beyond 250 m; with radar flicker also filtered, 20
-  cut-ins remain, all genuine lead-car changes, still to be hand-checked.
+  cut-ins remained. Reviewing their plots showed most were still radar artefacts (see the v3 rule below).
+- **Far leads and curves fake cut-ins.** The top "cut-in" swapped a lead 205 m away for one at 29 m
+  that then pulled away, on a curve. Rule v3 requires the previous lead within 80 m, the new lead
+  closing or matching speed over its first second, and |yaw rate| under 3°/s: 20 cut-ins became 3.
 - **Multi-row timestamps.** Radar has one row per tracked object, spread over ~10 ms per scan; raw GNSS
   has one row per satellite. Naive rate stats showed radar at 62,663 Hz, then 800 Hz with false gaps.
   Rows are now grouped into scans: radar reads its true 20 Hz, and the only gap flagged is a real 2.65 s one.
@@ -145,10 +149,11 @@ drivelog/
   silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
   detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
   label.py     labelling candidates, plots, the labelling loop, and rule evaluation
-  catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events)
+  rank.py      per-second features → isolation forest per car → surprise score, compared with the rules
+  catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events, surprise)
   quality.py   data-quality report
   synth.py     synthetic segments in the real format, for tests and dry runs
-  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | evaluate | query | report`
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | rank | evaluate | query | report`
 queries/       SQL you can run with `drivelog query <file>`
 labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
 tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP
@@ -172,7 +177,24 @@ note. Answers are appended to `labels/labels.csv`; the latest answer per candida
 
 `drivelog evaluate` gives precision per rule with Wilson 95% intervals, recall estimated from near-miss
 and random candidates labelled as real (an upper bound, since only the candidate pool is searched), a
-confusion table of detected vs true type, and the list of sensor glitches.
+confusion table of detected vs true type, and the list of sensor glitches. When the rules change after
+the candidates were drawn (as the cut-in rule did), it also shows which labelled events the new rules
+drop, so labels test the change directly.
+
+## Surprise ranking (M5, part 1)
+
+```bash
+pip install -e '.[ml]'
+drivelog rank --candidates      # -> data/gold/surprise, reports/surprise.md, labels/candidates_m5.csv
+drivelog label --batch m5       # label the model's top unflagged finds
+```
+
+Each second of driving above 5 mph becomes 11 features (speed, acceleration mean/min/max, jerk,
+steering rate, yaw rate, lateral acceleration = speed × yaw rate, time headway, closing speed, share of
+the second with a lead). Features are robust-scaled per car (median/IQR) and an isolation forest is
+fitted per car with a fixed seed, so the Toyota/Honda sensor differences don't dominate. The report
+gives precision@k against the rule events (agreement, not correctness, until labels exist), how many
+rule events reach the top 1%, and the most surprising seconds no rule flagged.
 
 ## Roadmap
 
@@ -180,9 +202,9 @@ confusion table of detected vs true type, and the list of sensor glitches.
 |---|---|---|---|
 | 1 | **Load real data into Parquet + DuckDB** | `fetch` + `ingest` load real segments; re-run is a no-op; quality report written | **Done.** 170 segments (2.8 h) from chunks 1, 2, 4, 6, 8, 10, both cars: 485 MB downloaded of ~56 GB of zips, 9.7M rows ingested, 0 quarantined |
 | 2 | **Silver: aligned 10 Hz vehicle state** | Per segment: speed, accel (CAN speed derivative and IMU), steering + steering rate, yaw rate (gyro), lead distance + relative speed + track (radar), each with its age; alignment checked on hard brakes seen in both CAN speed and IMU | **Done.** 101,761 rows from 170 segments in 1.5 s. CAN accel vs IMU ax: corr 0.82 (Toyota), 0.86 (Honda); cross-correlation lag 0 ms on 7 of the 8 hardest Toyota brakes. Radar lead present 81% of the time on both cars |
-| 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v2 rules, untuned).** `drivelog detect`: 66 events in 2.8 h (23/h), 2.5 s. Next: measure precision against hand labels (M4) |
-| 4 | **Hand labels** | A labelling CLI shows each candidate's plot and summary and records real/not, true type, severity and a note; ~100 candidates labelled; precision and recall per rule | **Tool built, labelling in progress.** 100 candidates (66 events, 20 near misses, 14 random windows) with plots; `drivelog evaluate` reports on partial labels |
-| 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | Not started |
+| 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v3 rules).** `drivelog detect`: 49 events in 2.8 h, 3 s. v3 added cut-in plausibility checks (20 → 3). Next: measure precision against hand labels (M4) |
+| 4 | **Hand labels** | A labelling CLI shows each candidate's plot and summary and records real/not, true type, severity and a note; ~100 candidates labelled; precision and recall per rule | **Tool built, waiting on labels.** 100 candidates (66 v2 events, 20 near misses, 14 random windows) plus 10 model finds (`--batch m5`); `drivelog evaluate` reports on partial labels |
+| 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | **Part 1 done (unsupervised).** `drivelog rank`: 8,486 seconds scored in ~6 s; precision@20 vs rules 30% (base rate 4%). Next: the supervised classifier once labels exist |
 | 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | Not started |
 | 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
 | 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | Not started |
@@ -191,8 +213,10 @@ confusion table of detected vs true type, and the list of sensor glitches.
 
 - **Small sample.** 2.8 h of 33; one dongle per car; mostly California highway and commute driving.
 - **Untuned rules.** Thresholds are reasonable guesses, not fitted. Precision and recall wait on the
-  hand labels of M4. The top cut-in looks suspect: on a curve the previous "lead" was a car 205 m away
-  and the new one is pulling away, which a lane assignment without curvature correction can produce. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
+  hand labels of M4. The v3 cut-in checks were set by looking at 20 events, so they may now miss
+  real cut-ins; the labels on the original 20 will say. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
+- **"Surprising" is not "interesting".** The isolation forest finds rare driving, and in highway-heavy
+  data a sharp turn at 15 mph is rare. Scoring within speed bands, or the supervised model, should fix that.
 - **Lane changes are under-detected** (11 in 2.8 h): the yaw-based rule is strict to avoid curves.
 - **Radar lane assignment is crude.** The lead is the nearest track within 1.5 m laterally, with no
   road-curvature correction.

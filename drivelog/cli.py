@@ -7,6 +7,7 @@
   detect  Silver -> Gold events (hard brake, lane change, swerve, cut-in, tailgating)
   candidates  pick events, near misses and random windows to hand-label (+ plots)
   label   hand-label candidates (resumable)
+  rank      isolation-forest surprise score per second, vs the rules -> reports/surprise.md
   evaluate  rule precision/recall from the labels -> reports/rule_eval.md
   query   run SQL (or a .sql file) against the catalog
   report  write the data-quality report
@@ -107,15 +108,59 @@ def cmd_label(args):
     p = _paths(args)
     con = connect(p.catalog, read_only=True)
     lab = Path(args.labels)
-    s = run_labelling(con, lab / "candidates.csv", lab / "labels.csv", lab / "plots",
+    name = "candidates.csv" if args.batch in (None, "", "m4") else f"candidates_{args.batch}.csv"
+    if not (lab / name).exists():
+        sys.exit(f"no {lab / name}; run `drivelog candidates` or `drivelog rank --candidates` first")
+    s = run_labelling(con, lab / name, lab / "labels.csv", lab / "plots",
                       opener=None if args.no_open else args.opener, redo=args.redo)
     print(f"\nlabelled {s['labelled']} this session; {s['remaining']} candidates still unlabelled")
+
+
+def cmd_rank(args):
+    from .catalog import connect
+    from .label import plot_all, write_csv, read_csv, latest_labels, CANDIDATE_FIELDS
+    from .rank import run, compare, top_unflagged, to_candidates, report
+    p = _paths(args)
+    s = run(p.silver, p.gold, p.catalog, p.bronze, force=args.force)
+    print(f"{'reused' if s.skipped else 'scored'} {s.seconds:,} seconds "
+          f"({', '.join(f'{v} {c:,}' for v, c in sorted(s.by_vehicle.items()))}) in {s.elapsed:.1f}s")
+    con = connect(p.catalog, read_only=True)
+    res = compare(con)
+    found = top_unflagged(con, n=args.top)
+    md = report(res, found, s)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md)
+    print(md)
+    print(f"-- written to {out}", file=sys.stderr)
+    if args.candidates:
+        lab = Path(args.labels)
+        path = lab / "candidates_m5.csv"
+        labelled = set(latest_labels(read_csv(lab / "labels.csv")))
+        old = read_csv(path)
+        if any(c["candidate_id"] in labelled for c in old):
+            print(f"{path} already has labels; left unchanged", file=sys.stderr)
+        else:
+            cands = to_candidates(found)
+            write_csv(path, cands, CANDIDATE_FIELDS)
+            print(f"{len(cands)} candidates written to {path}; label them with `drivelog label --batch m5`")
+            try:
+                plot_all(con, cands, lab / "plots")
+            except ImportError:
+                pass
 
 
 def cmd_evaluate(args):
     from .label import evaluate, evaluation_report, read_csv
     lab = Path(args.labels)
-    md = evaluation_report(evaluate(read_csv(lab / "candidates.csv"), read_csv(lab / "labels.csv")))
+    current = None
+    try:
+        from .catalog import connect
+        with connect(_paths(args).catalog, read_only=True) as con:
+            current = {r[0] for r in con.execute("select event_id from events").fetchall()}
+    except Exception:
+        pass
+    md = evaluation_report(evaluate(read_csv(lab / "candidates.csv"), read_csv(lab / "labels.csv"), current))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(md)
@@ -193,6 +238,14 @@ def main(argv=None):
     lb.add_argument("--no-open", action="store_true", help="don't open each plot")
     lb.add_argument("--opener", default="open" if sys.platform == "darwin" else "xdg-open", help="command that opens a PNG")
     lb.add_argument("--redo", metavar="ID", help="relabel one candidate")
+    lb.add_argument("--batch", default=None, help="which candidate file: m4 (default, candidates.csv) or m5 (candidates_m5.csv)")
+
+    rk = sub.add_parser("rank"); rk.set_defaults(fn=cmd_rank)
+    rk.add_argument("--force", action="store_true", help="refit even if Silver is unchanged")
+    rk.add_argument("--top", type=int, default=10, help="how many unflagged surprising seconds to list")
+    rk.add_argument("--candidates", action="store_true", help="write them to labels/candidates_m5.csv for labelling")
+    rk.add_argument("--labels", default="labels")
+    rk.add_argument("--out", default="reports/surprise.md")
 
     ev = sub.add_parser("evaluate"); ev.set_defaults(fn=cmd_evaluate)
     ev.add_argument("--labels", default="labels")
