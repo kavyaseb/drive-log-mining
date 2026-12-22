@@ -82,7 +82,8 @@ def test_export_writes_every_candidate(raw, paths, tmp_path):
     assert export(con, lab, out) == len(cands)
     data = json.loads(out.read_text())
     first = data[0]
-    assert {"id", "batch", "flagged", "car", "span", "question", "description", "series"} <= set(first)
+    assert {"id", "batch", "flagged", "car", "span", "question", "stats", "description", "series"} <= set(first)
+    assert first["stats"]["decel_peak"] is None or first["stats"]["decel_peak"] >= 0
     sr = first["series"]
     assert len(sr["t_rel"]) == len(sr["speed_mph"]) == len(sr["lead_dist_m"]) > 10
     assert all(v is None or v <= 150 for v in sr["lead_dist_m"])

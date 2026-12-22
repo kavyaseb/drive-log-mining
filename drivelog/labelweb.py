@@ -28,7 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .label import EVENT_TYPES, LABEL_FIELDS, TRUE_TYPES, append_label, read_csv, window
+from .detect import CONFIG
+from .label import EVENT_TYPES, LABEL_FIELDS, MPH, TRUE_TYPES, append_label, read_csv, window
 
 PAD_S = 6.0
 STEP = 2                 # Silver is 10 Hz; every 2nd row gives 5 Hz
@@ -136,6 +137,113 @@ def describe(s: dict, span: float) -> str:
     return " ".join(out)
 
 
+# ---------- the numbers behind each question ----------
+
+G = 9.81
+
+
+def _run_s(mask, dt: float = 0.1) -> float:
+    """Longest unbroken stretch where mask is true, in seconds."""
+    best = cur = 0
+    for m in mask:
+        cur = cur + 1 if m else 0
+        best = max(best, cur)
+    return best * dt
+
+
+def _first(a):
+    f = a[np.isfinite(a)]
+    return float(f[0]) if f.size else None
+
+
+def _last(a):
+    f = a[np.isfinite(a)]
+    return float(f[-1]) if f.size else None
+
+
+def stats(con, c: dict) -> dict:
+    """Key numbers for one candidate, from the full 10 Hz data. Each is None when it can't be measured.
+
+    Over the span padded 0.5 s each side: peak deceleration and how long it stayed past 3 m/s^2,
+    speeds, distance travelled while braking, time headway (min, mean, time under 1 s), the gap
+    to the car ahead at the start and end, the biggest jump in that gap (cut-ins) with the new
+    car's relative speed and our braking in the 3 s after, an estimated sideways shift (heading
+    from yaw rate minus a 20 s median, integrated twice with speed), steering, yaw each way, and
+    lateral acceleration (speed x yaw rate).
+    """
+    t0, t1 = float(c["t_start"]), float(c["t_end"])
+    w = window(con, c, pad=10.0)
+    rel = con.execute("""SELECT t, lead_rel_speed FROM vehicle_state_10hz
+                         WHERE route_id = ? AND segment_num = ? AND t BETWEEN ? AND ? ORDER BY t""",
+                      [c["route_id"], int(c["segment_num"]), t0 - 10, t1 + 10]).fetchall()
+    relmap = {round(t, 1): v for t, v in rel}
+    w["rel"] = np.array([np.nan if relmap.get(round(t, 1)) is None else relmap[round(t, 1)] for t in w["t"]], float)
+    m = (w["t"] >= t0 - 0.5) & (w["t"] <= t1 + 0.5)
+    if not m.any():
+        return {}
+    g = lambda k: w[k][m]
+    fin = lambda a: a[np.isfinite(a)]
+    r = lambda x, nd=2: None if x is None or not np.isfinite(x) else round(float(x), nd)
+
+    acc, spd, mph = g("accel"), g("speed"), g("mph")
+    lead = np.where(g("lead") <= LEAD_MAX_M, g("lead"), np.nan)
+    hw = np.where(np.isfinite(lead) & (spd > 1), lead / np.where(spd > 1, spd, 1), np.nan)
+    out = {"span_s": r(t1 - t0, 1), "max_mph": r(np.nanmax(mph), 0) if fin(mph).size else None}
+
+    # braking
+    out["decel_peak"] = r(max(0.0, -np.nanmin(acc))) if fin(acc).size else None
+    out["s_past_3"] = r(_run_s(acc < -3.0), 1)
+    out["mph_start"], out["mph_end"] = r(_first(mph), 0), r(_last(mph), 0)
+    out["mph_min"] = r(np.nanmin(mph), 0) if fin(mph).size else None
+    braking = (acc < -1.0) & np.isfinite(spd)
+    out["brake_dist_m"] = r(np.sum(spd[braking]) * 0.1, 0) if braking.any() else 0
+
+    # following distance
+    out["gap_start_m"], out["gap_end_m"] = r(_first(lead), 0), r(_last(lead), 0)
+    out["gap_min_m"] = r(np.nanmin(lead), 0) if fin(lead).size else None
+    out["hw_start"], out["hw_end"] = r(_first(hw)), r(_last(hw))
+    out["hw_min"] = r(np.nanmin(hw)) if fin(hw).size else None
+    out["hw_avg"] = r(np.nanmean(hw)) if fin(hw).size else None
+    out["s_under_1"] = r(_run_s(hw < 1.0), 1)
+
+    # cut-in: the biggest drop in the gap from one reading to the next
+    li = np.where(np.isfinite(lead))[0]
+    out["jump_before_m"] = out["jump_after_m"] = out["hw_after"] = out["rel_mph"] = out["decel_after"] = None
+    if li.size >= 2:
+        d = np.diff(lead[li])
+        j = int(np.argmin(d))
+        if d[j] < 0:
+            a, b = li[j], li[j + 1]
+            out["jump_before_m"], out["jump_after_m"] = r(lead[a], 0), r(lead[b], 0)
+            out["hw_after"] = r(hw[b])
+            tj = g("t")[b]
+            after = (w["t"] >= tj) & (w["t"] <= tj + 1.0)
+            rv = fin(w["rel"][after])
+            out["rel_mph"] = r(rv.mean() * MPH, 1) if rv.size else None
+            after3 = (w["t"] >= tj) & (w["t"] <= tj + 3.0)
+            a3 = fin(w["accel"][after3])
+            out["decel_after"] = r(-a3.min()) if a3.size else None
+
+    # lane change / swerve
+    # sideways shift over the span itself: the road's own curve is the span's mean yaw rate,
+    # which a lane change (out and back to the same heading) leaves untouched
+    core = (w["t"] >= t0) & (w["t"] <= t1)
+    yc = w["yaw"][core]
+    base = float(np.nanmean(yc)) if fin(yc).size else 0.0
+    heading = np.cumsum(np.nan_to_num(yc - base)) * 0.1         # deg, left +
+    lateral = np.cumsum(np.nan_to_num(w["speed"][core]) * np.sin(np.radians(heading))) * 0.1 if core.any() else np.zeros(1)
+    out["shift_m"] = r(np.max(np.abs(lateral)), 1) if lateral.size else None
+    st = fin(g("steer"))
+    out["steer_peak"] = r(np.max(np.abs(st - np.median(st))), 0) if st.size else None
+    yv = fin(g("yaw"))
+    out["yaw_left"] = r(max(0.0, yv.max() - base), 1) if yv.size else None
+    out["yaw_right"] = r(max(0.0, base - yv.min()), 1) if yv.size else None
+    rate = fin(np.abs(g("steer_rate")))
+    out["rate_peak"] = r(rate.max(), 0) if rate.size else None
+    lat = np.abs(spd * np.radians(g("yaw"))) / G
+    out["lat_g"] = r(np.nanmax(lat)) if fin(lat).size else None
+    return out
+
 def series(con, c: dict) -> dict:
     w = window(con, c, pad=PAD_S)
     t0 = float(c["t_start"])
@@ -153,7 +261,7 @@ def export_candidate(con, c: dict, batch: str) -> dict:
     date = route.split("|")[-1][:10] if "|" in route else ""
     return {"id": c["candidate_id"], "batch": batch, "source": c["source"], "flagged": c["event_type"] or None,
             "car": CARS.get(c["vehicle"], c["vehicle"]), "date": date, "segment": int(c["segment_num"]),
-            "span": [0.0, span], "question": question(c), "description": describe(s, span), "series": s}
+            "span": [0.0, span], "question": question(c), "stats": stats(con, c), "description": describe(s, span), "series": s}
 
 
 def export(con, labels_dir: Path, out: Path) -> int:
