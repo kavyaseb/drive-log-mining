@@ -21,3 +21,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .DS_Store
+
+# the labelling page's data, rebuilt by `drivelog export-labelling`
+labels/web/

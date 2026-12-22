@@ -8,6 +8,8 @@
   candidates  pick events, near misses and random windows to hand-label (+ plots)
   label   hand-label candidates (resumable)
   rank      isolation-forest surprise score per second, vs the rules -> reports/surprise.md
+  export-labelling  candidates + charts as JSON for the labelling web page
+  import-labels     answers from the labelling page -> labels/labels.csv
   evaluate  rule precision/recall from the labels -> reports/rule_eval.md
   query   run SQL (or a .sql file) against the catalog
   report  write the data-quality report
@@ -168,6 +170,24 @@ def cmd_evaluate(args):
     print(f"-- written to {out}", file=sys.stderr)
 
 
+def cmd_export_labelling(args):
+    from .catalog import connect
+    from .labelweb import export
+    con = connect(_paths(args).catalog, read_only=True)
+    n = export(con, Path(args.labels), Path(args.out))
+    print(f"{n} candidates -> {args.out}")
+
+
+def cmd_import_labels(args):
+    from .label import read_csv
+    from .labelweb import import_answers
+    lab = Path(args.labels)
+    known = {c["candidate_id"] for name in ("candidates.csv", "candidates_m5.csv") for c in read_csv(lab / name)}
+    s = import_answers(Path(args.src).read_text(), lab / "labels.csv", known)
+    print(f"added {s['added']} labels to {lab / 'labels.csv'}; {s['already']} already there, "
+          f"{s['unsure']} 'not sure' left out, {s['unknown']} for unknown candidates")
+
+
 def cmd_query(args):
     from .catalog import connect
     sql = Path(args.sql).read_text() if args.sql.endswith(".sql") else args.sql
@@ -250,6 +270,14 @@ def main(argv=None):
     ev = sub.add_parser("evaluate"); ev.set_defaults(fn=cmd_evaluate)
     ev.add_argument("--labels", default="labels")
     ev.add_argument("--out", default="reports/rule_eval.md")
+
+    ex = sub.add_parser("export-labelling"); ex.set_defaults(fn=cmd_export_labelling)
+    ex.add_argument("--labels", default="labels")
+    ex.add_argument("--out", default="labels/web/candidates.json")
+
+    im = sub.add_parser("import-labels"); im.set_defaults(fn=cmd_import_labels)
+    im.add_argument("--from", dest="src", required=True, help="answers saved by the labelling page (JSON)")
+    im.add_argument("--labels", default="labels")
 
     q = sub.add_parser("query"); q.set_defaults(fn=cmd_query)
     q.add_argument("sql", help="SQL text or path to a .sql file")

@@ -27,7 +27,7 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Events | 49 in 2.8 h: 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²), 3 cut-ins (down from 20 after the v3 plausibility checks) |
 | Surprise model | Isolation forest per car over 8,486 one-second windows in ~6 s. 30% of its top 20 seconds overlap a rule event (base rate 4%); its top unflagged seconds are mostly sharp low-speed turns, plus a hard launch from a stop and a radar lock on a stationary object |
 | Query | "every second above 60 mph with steering beyond 5°" over all 170 segments: 680 rows in ~0.2 s |
-| Tests | 33 pytest tests on synthetic data in the real on-disk format |
+| Tests | 38 pytest tests on synthetic data in the real on-disk format |
 
 Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
 
@@ -113,7 +113,7 @@ git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
 pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
-pytest                                  # 30 tests, ~10 s, no network needed
+pytest                                  # 38 tests, ~10 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
@@ -149,11 +149,12 @@ drivelog/
   silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
   detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
   label.py     labelling candidates, plots, the labelling loop, and rule evaluation
+  labelweb.py  export candidates for the labelling web page, import its answers
   rank.py      per-second features → isolation forest per car → surprise score, compared with the rules
   catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events, surprise)
   quality.py   data-quality report
   synth.py     synthetic segments in the real format, for tests and dry runs
-  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | rank | evaluate | query | report`
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | query | report`
 queries/       SQL you can run with `drivelog query <file>`
 labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
 tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP
@@ -174,6 +175,18 @@ Each plot shows ±8 s around the candidate: speed, CAN vs IMU acceleration, stee
 yaw rate, and lead distance with time headway, with the candidate span shaded. For each candidate the
 CLI asks: real event? (y/n/skip/quit), true type (or `other` / `sensor_glitch`), severity 1–3, and a
 note. Answers are appended to `labels/labels.csv`; the latest answer per candidate wins.
+
+There is also a web page for labelling, easier than the Terminal: one moment per screen with a
+stacked chart, a plain-English description built from the numbers, and Yes / No / Not sure buttons.
+It works on a phone, and answers are saved to a small database as they are given.
+
+```
+drivelog export-labelling                      # -> labels/web/candidates.json (the page's data)
+drivelog import-labels --from answers.jsonl    # page answers -> labels/labels.csv; "not sure" is left out
+```
+
+The importer writes the same rows the Terminal labeller writes, skips rows it has already imported,
+and appends a changed answer so that the latest one wins.
 
 `drivelog evaluate` gives precision per rule with Wilson 95% intervals, recall estimated from near-miss
 and random candidates labelled as real (an upper bound, since only the candidate pool is searched), a
