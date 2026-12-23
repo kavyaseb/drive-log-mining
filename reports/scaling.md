@@ -2,7 +2,7 @@
 
 The first milestones ran on a 170-segment sample (2.8 h). This run took the pipeline to every
 segment in comma2k19: all 10 chunks, both cars, telemetry only (no video). Machine: a 10-core
-laptop with 16 GB RAM, on a home connection. Raw log of the run: [`full_run.log`](full_run.log).
+laptop with 16 GB RAM. Raw log of the run: [`full_run.log`](full_run.log).
 
 ## Before and after
 
