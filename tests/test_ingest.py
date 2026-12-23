@@ -76,6 +76,7 @@ def test_crash_midway_then_rerun_completes(raw, paths, monkeypatch):
         return real(seg, bronze)
 
     monkeypatch.setattr(ing, "ingest_segment", flaky)
+    monkeypatch.setattr(ing, "BATCH", 1)  # commit every segment, so exactly 2 survive the crash
     try:
         _ingest(raw, paths)
     except KeyboardInterrupt:
@@ -84,6 +85,29 @@ def test_crash_midway_then_rerun_completes(raw, paths, monkeypatch):
     s = _ingest(raw, paths)
     assert (s.ingested, s.skipped) == (2, 2)
     assert connect(paths.catalog).execute("SELECT count(*) FROM ingest_ledger").fetchone()[0] == 4
+
+
+def test_crash_loses_only_the_open_batch(raw, paths, monkeypatch):
+    """With batched commits, a crash rolls back the open batch; the rerun redoes just those."""
+    import drivelog.ingest as ing
+    real = ing.ingest_segment
+    calls = {"n": 0}
+
+    def flaky(seg, bronze):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise KeyboardInterrupt("simulated crash")
+        return real(seg, bronze)
+
+    monkeypatch.setattr(ing, "ingest_segment", flaky)
+    monkeypatch.setattr(ing, "BATCH", 2)  # segments 1-2 committed, 3 pending when 4 crashes
+    try:
+        _ingest(raw, paths)
+    except KeyboardInterrupt:
+        pass
+    monkeypatch.setattr(ing, "ingest_segment", real)
+    s = _ingest(raw, paths)
+    assert (s.ingested, s.skipped) == (2, 2)
 
 
 def test_multi_track_radar_rate_and_gaps():

@@ -345,8 +345,24 @@ def _stored_fingerprint(path: Path) -> str | None:
     return json.loads(md[b"drivelog"]).get("fingerprint") if b"drivelog" in md else None
 
 
-def run(silver: Path, gold: Path, catalog: Path, bronze: Path, force: bool = False, log=print) -> DetectSummary:
+def _work(job: tuple) -> tuple:
+    """Worker side: detect events in one Silver file and write its Gold file. Never touches DuckDB."""
+    src, dest, vehicles, force = job
+    route_id = pq.read_table(src, columns=["route_id"]).column("route_id")[0].as_py() if pq.read_metadata(src).num_rows else None
+    vehicle = vehicles.get(route_id, "unknown")
+    fp = fingerprint(src, vehicle)
+    if not force and dest.exists() and _stored_fingerprint(dest) == fp:
+        return src.stem, "skipped", 0
+    events = detect_segment(pq.read_table(src), vehicle)
+    events = events.replace_schema_metadata({"drivelog": json.dumps({"fingerprint": fp, "version": DETECTOR_VERSION})})
+    write_parquet_atomic(events, dest)  # written even when empty, so "no events" is recorded
+    return src.stem, "built", events.num_rows
+
+
+def run(silver: Path, gold: Path, catalog: Path, bronze: Path, force: bool = False, log=print,
+        workers: int = 1) -> DetectSummary:
     from .catalog import connect, ensure_tables, refresh_views
+    from .parallel import Progress, pmap
 
     started = time.perf_counter()
     s = DetectSummary()
@@ -358,22 +374,21 @@ def run(silver: Path, gold: Path, catalog: Path, bronze: Path, force: bool = Fal
         vehicles = {}
     out_dir = Path(gold) / "events"
     live = set()
+    jobs = []
     for src in sorted((Path(silver) / SILVER_TABLE).glob("*.parquet")):
+        live.add(src.name)
+        jobs.append((src, out_dir / src.name, vehicles, force))
+    prog = Progress("detect", len(jobs)) if len(jobs) > 50 else None
+    for name, outcome, n in pmap(_work, jobs, workers=workers, chunksize=8):
         s.seen += 1
-        dest = out_dir / src.name
-        live.add(dest.name)
-        route_id = pq.read_table(src, columns=["route_id"]).column("route_id")[0].as_py() if pq.read_metadata(src).num_rows else None
-        vehicle = vehicles.get(route_id, "unknown")
-        fp = fingerprint(src, vehicle)
-        if not force and dest.exists() and _stored_fingerprint(dest) == fp:
+        if prog:
+            prog.step()
+        if outcome == "skipped":
             s.skipped += 1
             continue
-        events = detect_segment(pq.read_table(src), vehicle)
-        events = events.replace_schema_metadata({"drivelog": json.dumps({"fingerprint": fp, "version": DETECTOR_VERSION})})
-        write_parquet_atomic(events, dest)  # written even when empty, so "no events" is recorded
         s.built += 1
-        s.events += events.num_rows
-        log(f"  {events.num_rows:3d} events  {src.stem}")
+        s.events += n
+        log(f"  {n:3d} events  {name}")
     for stale in out_dir.glob("*.parquet") if out_dir.exists() else []:
         if stale.name not in live:  # its Silver input is gone
             stale.unlink()

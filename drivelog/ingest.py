@@ -164,47 +164,91 @@ def ingest_segment(segment: Segment, bronze: Path) -> list[SignalResult]:
     return results
 
 
-def run(raw: Path, bronze: Path, catalog: Path, force: bool = False, log=print) -> IngestSummary:
-    started = time.perf_counter()
-    summary = IngestSummary()
-    con = connect(catalog)
-    ensure_tables(con)
-    for seg in discover_segments(raw):
-        summary.seen += 1
-        digest = content_hash(seg)
-        prev = con.execute(
-            "SELECT content_hash FROM ingest_ledger WHERE segment_id = ?", [seg.segment_id]
-        ).fetchone()
-        if prev and prev[0] == digest and not force:
-            summary.skipped += 1
-            continue
-        results = ingest_segment(seg, bronze)
+def _work(job: tuple) -> tuple:
+    """Worker side of ingest: hash the segment and, if it changed, write its Bronze files.
+
+    Runs in a worker process. It touches only this segment's own Parquet files and
+    returns what the parent needs for the ledger; it never opens the catalog.
+    """
+    seg, bronze, prev, force = job
+    digest = content_hash(seg)
+    if prev == digest and not force:
+        return seg, digest, None
+    return seg, digest, ingest_segment(seg, bronze)
+
+
+BATCH = 100  # segments per catalog transaction
+
+
+def _flush(con, pending: list[tuple], summary: IngestSummary, log) -> None:
+    if not pending:
+        return
+    ledger, quar, stats, ids = [], [], [], []
+    for seg, digest, results in pending:
         bad = [r for r in results if r.reason]
         good = [r for r in results if not r.reason]
         status = "ok" if not bad else ("partial" if good else "failed")
-        # one transaction per segment: ledger + quarantine + stats move together
-        con.execute("BEGIN")
-        con.execute("DELETE FROM quarantine WHERE segment_id = ?", [seg.segment_id])
-        con.execute("DELETE FROM signal_stats WHERE segment_id = ?", [seg.segment_id])
-        for r in bad:
-            con.execute("INSERT INTO quarantine VALUES (?, ?, ?, ?, now())", [seg.segment_id, r.signal, r.reason, r.detail])
-        for r in good:
-            s = r.stats
-            con.execute(
-                "INSERT INTO signal_stats VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [seg.segment_id, seg.route_id, seg.segment_num, r.signal, r.rows, r.width,
-                 s["t_start"], s["t_end"], s["rate_hz"], s["max_gap_s"], s["nan_frac"]],
-            )
-        con.execute(
-            "INSERT OR REPLACE INTO ingest_ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, now())",
-            [seg.segment_id, seg.route_id, seg.segment_num, seg.chunk, digest, status,
-             len(good), sum(r.rows for r in good), __version__],
-        )
-        con.execute("COMMIT")
+        ids.append(seg.segment_id)
+        ledger.append((seg.segment_id, seg.route_id, seg.segment_num, seg.chunk, digest, status,
+                       len(good), sum(r.rows for r in good), __version__))
+        quar += [(seg.segment_id, r.signal, r.reason, r.detail) for r in bad]
+        stats += [(seg.segment_id, seg.route_id, seg.segment_num, r.signal, r.rows, r.width, r.stats["t_start"],
+                   r.stats["t_end"], r.stats["rate_hz"], r.stats["max_gap_s"], r.stats["nan_frac"]) for r in good]
         summary.ingested += 1
         summary.quarantined_signals += len(bad)
         summary.rows += sum(r.rows for r in good)
         log(f"  {status:7s} {seg.segment_id}  signals={len(good)} quarantined={len(bad)}")
+
+    def arrow(rows, names, types):
+        return pa.table({n: pa.array([r[i] for r in rows], t) for i, (n, t) in enumerate(zip(names, types))})
+
+    s, i, f = pa.string(), pa.int64(), pa.float64()
+    con.register("_ids", arrow([(x,) for x in ids], ["segment_id"], [s]))
+    con.register("_ledger", arrow(ledger, ["segment_id", "route_id", "segment_num", "chunk", "content_hash", "status",
+                                           "n_signals", "n_rows", "code_version"], [s, s, i, s, s, s, i, i, s]))
+    con.register("_quar", arrow(quar, ["segment_id", "signal", "reason", "detail"], [s, s, s, s]))
+    con.register("_stats", arrow(stats, ["segment_id", "route_id", "segment_num", "signal", "n_rows", "width", "t_start",
+                                         "t_end", "rate_hz", "max_gap_s", "nan_frac"], [s, s, i, s, i, i, f, f, f, f, f]))
+    con.execute("BEGIN")
+    for table in ("quarantine", "signal_stats", "ingest_ledger"):
+        con.execute(f"DELETE FROM {table} WHERE segment_id IN (SELECT segment_id FROM _ids)")
+    con.execute("INSERT INTO quarantine SELECT segment_id, signal, reason, detail, now() FROM _quar")
+    con.execute("INSERT INTO signal_stats SELECT * FROM _stats")
+    con.execute("INSERT INTO ingest_ledger SELECT *, now() FROM _ledger")
+    con.execute("COMMIT")
+    for name in ("_ids", "_ledger", "_quar", "_stats"):
+        con.unregister(name)
+    pending.clear()
+
+
+def run(raw: Path, bronze: Path, catalog: Path, force: bool = False, log=print, workers: int = 1,
+        progress: bool = True) -> IngestSummary:
+    from .parallel import Progress, pmap
+
+    started = time.perf_counter()
+    summary = IngestSummary()
+    con = connect(catalog)
+    ensure_tables(con)
+    known = dict(con.execute("SELECT segment_id, content_hash FROM ingest_ledger").fetchall())
+    segments = discover_segments(raw)
+    prog = Progress("ingest", len(segments)) if progress and len(segments) > 50 else None
+    jobs = [(seg, bronze, known.get(seg.segment_id), force) for seg in segments]
+    # Only this (parent) process writes to DuckDB. Writes are batched: one transaction
+    # per BATCH segments, with all their ledger, quarantine and stats rows inserted
+    # together from Arrow tables. A crash loses at most the open batch, and a rerun
+    # redoes exactly those segments (their Parquet files are rewritten identically).
+    pending: list[tuple] = []
+    for seg, digest, results in pmap(_work, jobs, workers=workers):
+        summary.seen += 1
+        if prog:
+            prog.step()
+        if results is None:
+            summary.skipped += 1
+            continue
+        pending.append((seg, digest, results))
+        if len(pending) >= BATCH:
+            _flush(con, pending, summary, log)
+    _flush(con, pending, summary, log)
     refresh_views(con, bronze)
     con.close()
     summary.seconds = time.perf_counter() - started

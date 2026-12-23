@@ -20,16 +20,36 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 
 | | |
 |---|---|
-| Data | 170 segments, 2.8 h of driving, 86 routes, both vehicles (50 Toyota, 120 Honda) |
-| Download | 428 MB fetched for 150 of them out of ~47 GB of zips, via HTTP Range reads (telemetry only, no video) |
-| Ingest | 9.67M rows into Bronze Parquet in 14.5 s, 0 quarantined; re-runs are no-ops |
-| Silver | 101,761 aligned 10 Hz rows in 1.5 s; CAN-derived and IMU deceleration line up with 0 ms lag on 7 of the 8 hardest brakes checked |
-| Events | 49 in 2.8 h: 14 swerves, 11 lane changes, 11 tailgating episodes, 6 moderate brakes, 4 hard brakes (hardest −4.21 m/s²), 3 cut-ins (down from 20 after the v3 plausibility checks) |
-| Surprise model | Isolation forest per car over 8,486 one-second windows in ~6 s. 30% of its top 20 seconds overlap a rule event (base rate 4%); its top unflagged seconds are mostly sharp low-speed turns, plus a hard launch from a stop and a radar lock on a stationary object |
-| Query | "every second above 60 mph with steering beyond 5°" over all 170 segments: 680 rows in ~0.2 s |
-| Tests | 38 pytest tests on synthetic data in the real on-disk format |
+| Data | **All of comma2k19: 2,035 segments, 33.8 h of driving, 178 routes**, both vehicles (1,653 Honda, 382 Toyota) |
+| Download | 5.48 GB fetched out of 94.6 GB of zips, via parallel HTTP Range reads (telemetry only, no video), in 6 min 07 s |
+| Ingest | 130.8M rows into Bronze Parquet in 20.6 s on 9 worker processes (5.4x serial), 0 quarantined; re-runs are no-ops |
+| Silver | 1.22M aligned 10 Hz rows in 4.0 s; CAN-derived and IMU deceleration line up with 0 ms lag on 7 of the 8 hardest brakes checked |
+| Events | 505 in 33.8 h: 130 lane changes, 110 tailgating episodes, 92 swerves, 68 moderate brakes, 57 hard brakes (hardest −5.16 m/s²), 48 cut-ins |
+| Surprise model | Isolation forest per car over 106,381 one-second windows in 9.2 s (886 MB peak). 20% of its top 20 seconds overlap a rule event (base rate 3%); its top unflagged seconds are sharp low-speed turns |
+| Query | "every second above 60 mph with steering beyond 5°": 13,284 rows in 0.12 s on Silver (1.16 s via the raw Bronze as-of join) |
+| Tests | 43 pytest tests on synthetic data in the real on-disk format, including parallel = serial and a deliberately flaky HTTP server |
 
+How it scaled from the 170-segment sample, and what broke: [`reports/scaling.md`](reports/scaling.md).
 Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
+
+## Scaling to 33 hours
+
+The first milestones ran on a 170-segment sample. Running every segment meant making each stage
+parallel without changing its results:
+
+| | 170-segment sample | full dataset | how |
+|---|---|---|---|
+| Segments / hours | 170 / 2.8 h | 2,035 / 33.8 h | `drivelog fetch --chunks 1-10 --max-segments 0` |
+| Fetch | ~1.4 s per segment, serial | 6 min 07 s for all, 14.9 MB/s (7.3x) | 8 threads, each with its own Range-reading file; retries with backoff; resumable |
+| Ingest | 111.8 s serial for the full set | 20.6 s (5.4x) | 9 processes; only the parent writes DuckDB, 100 segments per transaction |
+| Silver + detect | 26.1 s serial | 8.2 s (3.2x) | process pool, one Parquet file per segment |
+| 60-mph query | 0.2 s | 0.12 s on Silver, 1.16 s on raw Bronze | ask aligned tables, not raw as-of joins |
+
+What broke at scale: a two-day-old `drivelog label` session held the catalog open, so every writer
+failed (DuckDB allows one writer, and not while another process has the file open). Then the single
+writer became the bottleneck, with workers waiting on per-row inserts until writes were batched.
+The data showed Toyota radar dropouts up to 42.7 s and signals missing from hundreds of segments.
+Details and numbers: [`reports/scaling.md`](reports/scaling.md).
 
 ## Bugs the real data exposed
 
@@ -113,7 +133,7 @@ git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
 pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
-pytest                                  # 38 tests, ~10 s, no network needed
+pytest                                  # 43 tests, ~30 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
@@ -123,9 +143,9 @@ drivelog --data data-synth silver --check 4
 drivelog --data data-synth detect
 
 # 2) Real data: telemetry only, without the ~9 GB downloads
-drivelog fetch --chunk 1 --max-segments 20
-for c in 2 4 6 8 10; do drivelog fetch --chunk $c --max-segments 30 --per-route 3; done   # ~430 MB, ~4 min
-drivelog ingest
+drivelog fetch --chunks 1-10 --max-segments 0   # everything: 5.5 GB, ~6 min, ~15 GB on disk; re-run resumes
+# or a small sample:  for c in 1 2 4 6 8 10; do drivelog fetch --chunk $c --max-segments 30 --per-route 3; done
+drivelog ingest                          # --workers N (default: cores - 1); --workers 1 = serial
 drivelog query queries/fast_and_turning.sql
 drivelog query queries/alignment_check.sql
 drivelog report                         # -> reports/quality.md
@@ -144,8 +164,9 @@ the zip yourself and pass `--source /path/to/Chunk_1.zip`; the same code reads i
 drivelog/
   config.py    paths and the chunk URL
   layout.py    comma2k19 folder layout: segments, route ids, signal discovery
-  fetch.py     extract telemetry from a chunk zip over HTTP Range requests (or a local zip)
+  fetch.py     extract telemetry from chunk zips over parallel HTTP Range requests (or a local zip), with retries
   ingest.py    raw → Bronze Parquet, ledger, quarantine, per-signal stats
+  parallel.py  worker pool (workers write Parquet, only the parent writes DuckDB) and the progress line
   silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
   detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
   label.py     labelling candidates, plots, the labelling loop, and rule evaluation
@@ -157,7 +178,7 @@ drivelog/
   cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | query | report`
 queries/       SQL you can run with `drivelog query <file>`
 labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
-tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP
+tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP, parallel = serial, flaky server
 ```
 
 ## Labelling
@@ -220,17 +241,19 @@ rule events reach the top 1%, and the most surprising seconds no rule flagged.
 | 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | **Part 1 done (unsupervised).** `drivelog rank`: 8,486 seconds scored in ~6 s; precision@20 vs rules 30% (base rate 4%). Next: the supervised classifier once labels exist |
 | 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | Not started |
 | 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
-| 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | Not started |
+| 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | **Scale done.** 2,035 segments, 33.8 h: fetch 6 min, ingest 21 s, silver + detect 8 s; see [`reports/scaling.md`](reports/scaling.md). Write-up to follow |
 
 ## Honest limits
 
-- **Small sample.** 2.8 h of 33; one dongle per car; mostly California highway and commute driving.
+- **One dongle per car.** All 33.8 h, but one Honda and one Toyota, mostly California highway and commute driving.
 - **Untuned rules.** Thresholds are reasonable guesses, not fitted. Precision and recall wait on the
   hand labels of M4. The v3 cut-in checks were set by looking at 20 events, so they may now miss
   real cut-ins; the labels on the original 20 will say. The Toyota shows no cut-ins at all, which may be how its radar reuses track slots.
 - **"Surprising" is not "interesting".** The isolation forest finds rare driving, and in highway-heavy
   data a sharp turn at 15 mph is rare. Scoring within speed bands, or the supervised model, should fix that.
-- **Lane changes are under-detected** (11 in 2.8 h): the yaw-based rule is strict to avoid curves.
+- **Lane changes are under-detected** (3.8 per hour): the yaw-based rule is strict to avoid curves.
+- **Rules behave differently per car.** The Toyota swerves 6.0 times an hour against 2.0 for the Honda, and
+  has no cut-ins in 6.4 h; its radar also drops out for up to 42.7 s. Per-car calibration is open.
 - **Radar lane assignment is crude.** The lead is the nearest track within 1.5 m laterally, with no
   road-curvature correction.
 - **No video.** Events are found from telemetry only and have not been checked against footage yet.

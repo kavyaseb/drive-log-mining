@@ -1,7 +1,7 @@
 """drivelog <command>
 
   synth   make fake comma2k19-format segments (no download needed)
-  fetch   pull telemetry for N segments out of a chunk zip (URL or local path)
+  fetch   pull telemetry out of chunk zips (URL or local path), in parallel, resumable
   ingest  raw folders -> Bronze Parquet + DuckDB catalog (idempotent)
   silver  Bronze -> aligned 10 Hz vehicle state per segment (idempotent)
   detect  Silver -> Gold events (hard brake, lane change, swerve, cut-in, tailgating)
@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from .config import CHUNK_URL, Paths
+from .parallel import default_workers
 
 
 def _paths(args) -> Paths:
@@ -35,20 +36,53 @@ def cmd_synth(args):
     print(f"wrote {len(made)} synthetic segments under {_paths(args).raw}")
 
 
+def _chunk_list(spec: str) -> list[int]:
+    """'1-10' -> [1..10], '1,3,5' -> [1,3,5], '2-4,7' -> [2,3,4,7]"""
+    out = []
+    for part in spec.split(","):
+        a, _, b = part.strip().partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
 def cmd_fetch(args):
     from .fetch import fetch
-    source = args.source or CHUNK_URL.format(n=args.chunk)
-    print(f"source: {source}")
-    stats = fetch(source, _paths(args).raw, max_segments=None if args.max_segments == 0 else args.max_segments,
-                  include_global_pos=args.global_pos, per_route=args.per_route)
-    for k, v in stats.items():
-        print(f"  {k}: {v:,}" if isinstance(v, int) else f"  {k}: {v}")
+    from .parallel import Progress, fmt_secs
+    if args.source:
+        sources = [(args.source, args.source)]
+    else:
+        sources = [(f"Chunk_{n}", CHUNK_URL.format(n=n)) for n in (_chunk_list(args.chunks) if args.chunks else [args.chunk])]
+    total = {}
+    t0 = time.perf_counter()
+    for k, (name, source) in enumerate(sources, 1):
+        print(f"source {k}/{len(sources)}: {source}", flush=True)
+        prog = Progress(f"fetch {name}", 0, every=args.progress_every) if args.workers > 1 or len(sources) > 1 else None
+        t1 = time.perf_counter()
+        stats = fetch(source, _paths(args).raw, max_segments=None if args.max_segments == 0 else args.max_segments,
+                      include_global_pos=args.global_pos, per_route=args.per_route, workers=args.workers, progress=prog)
+        stats["seconds"] = round(time.perf_counter() - t1, 1)
+        for key, v in stats.items():
+            if key == "errors":
+                for e in v:
+                    print(f"  error: {e}")
+            elif isinstance(v, (int, float)):
+                total[key] = total.get(key, 0) + v
+                print(f"  {key}: {v:,}")
+    if len(sources) > 1:
+        el = time.perf_counter() - t0
+        print(f"all {len(sources)} sources in {fmt_secs(el)}: " + ", ".join(f"{k}={v:,}" for k, v in total.items() if k != "seconds"))
+        if total.get("bytes_downloaded"):
+            print(f"  average {total['bytes_downloaded'] / el / 1e6:.1f} MB/s downloaded")
+    if total.get("failed"):
+        print(f"{total['failed']} segments failed; run the same command again to retry just those", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_ingest(args):
     from .ingest import run
     p = _paths(args)
-    s = run(Path(args.raw) if args.raw else p.raw, p.bronze, p.catalog, force=args.force)
+    s = run(Path(args.raw) if args.raw else p.raw, p.bronze, p.catalog, force=args.force,
+            workers=args.workers, log=print if args.verbose else (lambda *_: None))
     print(f"seen={s.seen} ingested={s.ingested} skipped={s.skipped} "
           f"quarantined_signals={s.quarantined_signals} rows={s.rows:,} in {s.seconds:.1f}s")
 
@@ -56,7 +90,8 @@ def cmd_ingest(args):
 def cmd_silver(args):
     from .silver import alignment_check, run
     p = _paths(args)
-    s = run(p.bronze, p.silver, p.catalog, force=args.force, log=print if args.verbose else (lambda *_: None))
+    s = run(p.bronze, p.silver, p.catalog, force=args.force, log=print if args.verbose else (lambda *_: None),
+            workers=args.workers)
     print(f"seen={s.seen} built={s.built} skipped={s.skipped} empty={s.empty} rows={s.rows:,} in {s.seconds:.1f}s")
     if args.check:
         rows = alignment_check(p.bronze, top=args.check)
@@ -70,7 +105,8 @@ def cmd_detect(args):
     from .catalog import connect
     from .detect import build_events_report, run
     p = _paths(args)
-    s = run(p.silver, p.gold, p.catalog, p.bronze, force=args.force, log=print if args.verbose else (lambda *_: None))
+    s = run(p.silver, p.gold, p.catalog, p.bronze, force=args.force, log=print if args.verbose else (lambda *_: None),
+            workers=args.workers)
     print(f"seen={s.seen} built={s.built} skipped={s.skipped} events={s.events:,} in {s.seconds:.1f}s")
     con = connect(p.catalog, read_only=True)
     try:
@@ -227,6 +263,9 @@ def main(argv=None):
 
     f = sub.add_parser("fetch"); f.set_defaults(fn=cmd_fetch)
     f.add_argument("--chunk", type=int, default=1, help="comma2k19 chunk number 1-10")
+    f.add_argument("--chunks", help="several chunks, e.g. 1-10 or 1,3,5 (overrides --chunk)")
+    f.add_argument("--workers", type=int, default=8, help="parallel download threads (1 = serial)")
+    f.add_argument("--progress-every", type=float, default=10.0, metavar="S", help="seconds between progress lines")
     f.add_argument("--source", help="URL or local path to a chunk zip (overrides --chunk)")
     f.add_argument("--max-segments", type=int, default=5, help="0 = every segment in the chunk")
     f.add_argument("--per-route", type=int, metavar="K", help="at most K segments per route, spread round-robin over routes")
@@ -235,16 +274,20 @@ def main(argv=None):
     i = sub.add_parser("ingest"); i.set_defaults(fn=cmd_ingest)
     i.add_argument("--raw", help="raw folder (default <data>/raw)")
     i.add_argument("--force", action="store_true", help="re-ingest even if unchanged")
+    i.add_argument("--workers", type=int, default=default_workers(), help="worker processes (1 = serial)")
+    i.add_argument("-v", "--verbose", action="store_true", help="one line per segment")
 
     sv = sub.add_parser("silver"); sv.set_defaults(fn=cmd_silver)
     sv.add_argument("--force", action="store_true", help="rebuild even if inputs are unchanged")
     sv.add_argument("--check", type=int, default=0, metavar="N", help="also print the CAN/IMU alignment check for the N hardest brakes")
     sv.add_argument("-v", "--verbose", action="store_true")
+    sv.add_argument("--workers", type=int, default=default_workers(), help="worker processes (1 = serial)")
 
     d = sub.add_parser("detect"); d.set_defaults(fn=cmd_detect)
     d.add_argument("--force", action="store_true", help="re-detect even if inputs and config are unchanged")
     d.add_argument("--out", default="reports/events.md")
     d.add_argument("-v", "--verbose", action="store_true")
+    d.add_argument("--workers", type=int, default=default_workers(), help="worker processes (1 = serial)")
 
     c = sub.add_parser("candidates"); c.set_defaults(fn=cmd_candidates)
     c.add_argument("--n", type=int, default=100, help="total candidates (all events + ~20%% near misses + random windows)")

@@ -249,8 +249,24 @@ def _stored_fingerprint(path: Path) -> str | None:
     return (md.get(b"drivelog") and json.loads(md[b"drivelog"]).get("fingerprint")) or None
 
 
-def run(bronze: Path, silver: Path, catalog: Path, force: bool = False, log=print) -> SilverSummary:
+def _work(job: tuple) -> tuple:
+    """Worker side: build one segment's Silver file (or skip it). Never touches DuckDB."""
+    inputs, route_id, num, dest, force = job
+    fp = fingerprint(inputs)
+    if not force and dest.exists() and _stored_fingerprint(dest) == fp:
+        return route_id, num, "skipped", 0
+    tbl = build_segment(inputs, route_id, num)
+    if tbl is None:
+        dest.unlink(missing_ok=True)
+        return route_id, num, "empty", 0
+    tbl = tbl.replace_schema_metadata({"drivelog": json.dumps({"fingerprint": fp, "version": SILVER_VERSION})})
+    write_parquet_atomic(tbl, dest)
+    return route_id, num, "built", tbl.num_rows
+
+
+def run(bronze: Path, silver: Path, catalog: Path, force: bool = False, log=print, workers: int = 1) -> SilverSummary:
     from .catalog import connect, ensure_tables, refresh_views
+    from .parallel import Progress, pmap
 
     started = time.perf_counter()
     s = SilverSummary()
@@ -269,29 +285,28 @@ def run(bronze: Path, silver: Path, catalog: Path, force: bool = False, log=prin
         dongle, start = route_id.split("|", 1) if "|" in route_id else (route_id, "")
         by_key[Segment(Path("."), dongle, start, num).file_key] = (route_id, num)
 
+    jobs = []
     for speed_file in sorted((sig / f"signal={INPUTS['speed']}").glob("*.parquet")):
         key = speed_file.stem
         if key not in by_key:
             continue
-        s.seen += 1
         route_id, num = by_key[key]
         inputs = {name: sig / f"signal={k}" / f"{key}.parquet" for name, k in INPUTS.items()}
-        dest = out_dir / f"{key}.parquet"
-        fp = fingerprint(inputs)
-        if not force and dest.exists() and _stored_fingerprint(dest) == fp:
+        jobs.append((inputs, route_id, num, out_dir / f"{key}.parquet", force))
+    prog = Progress("silver", len(jobs)) if len(jobs) > 50 else None
+    for route_id, num, outcome, rows in pmap(_work, jobs, workers=workers):
+        s.seen += 1
+        if prog:
+            prog.step()
+        if outcome == "skipped":
             s.skipped += 1
-            continue
-        tbl = build_segment(inputs, route_id, num)
-        if tbl is None:
+        elif outcome == "empty":
             s.empty += 1
-            dest.unlink(missing_ok=True)
             log(f"  empty   {route_id}/{num}  (no overlap of speed and steering)")
-            continue
-        tbl = tbl.replace_schema_metadata({"drivelog": json.dumps({"fingerprint": fp, "version": SILVER_VERSION})})
-        write_parquet_atomic(tbl, dest)
-        s.built += 1
-        s.rows += tbl.num_rows
-        log(f"  built   {route_id}/{num}  rows={tbl.num_rows}")
+        else:
+            s.built += 1
+            s.rows += rows
+            log(f"  built   {route_id}/{num}  rows={rows}")
     refresh_views(con, bronze)
     con.close()
     s.seconds = time.perf_counter() - started

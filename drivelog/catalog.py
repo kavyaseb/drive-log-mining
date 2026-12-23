@@ -52,7 +52,18 @@ CREATE TABLE IF NOT EXISTS signal_stats (
 def connect(path: Path, read_only: bool = False) -> duckdb.DuckDBPyConnection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    return duckdb.connect(str(path), read_only=read_only)
+    try:
+        return duckdb.connect(str(path), read_only=read_only)
+    except duckdb.IOException as e:
+        # DuckDB allows one process to hold the file for writing, and a writer can't
+        # open it while another process has it open at all. Say which process, plainly.
+        if "lock" in str(e).lower():
+            pid = re.search(r"PID (\d+)", str(e))
+            raise SystemExit(
+                f"{path} is locked by another process{' (PID ' + pid.group(1) + ')' if pid else ''}, "
+                "e.g. an open `drivelog label` or `drivelog query` session. Close it and run this again; "
+                "nothing was changed.") from e
+        raise
 
 
 def ensure_tables(con: duckdb.DuckDBPyConnection) -> None:

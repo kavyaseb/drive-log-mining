@@ -24,3 +24,5 @@ __pycache__/
 
 # the labelling page's data, rebuilt by `drivelog export-labelling`
 labels/web/
+!reports/scaling.md
+!reports/full_run.log
