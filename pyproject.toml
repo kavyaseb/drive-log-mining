@@ -14,7 +14,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "pyyaml>=6"]
+agent = ["anthropic>=0.125", "pyyaml>=6"]
 label = ["matplotlib>=3.7"]
 ml = ["scikit-learn>=1.3"]
 

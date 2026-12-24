@@ -27,7 +27,8 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Events | 505 in 33.8 h: 130 lane changes, 110 tailgating episodes, 92 swerves, 68 moderate brakes, 57 hard brakes (hardest −5.16 m/s²), 48 cut-ins |
 | Surprise model | Isolation forest per car over 106,381 one-second windows in 9.2 s (886 MB peak). 20% of its top 20 seconds overlap a rule event (base rate 3%); its top unflagged seconds are sharp low-speed turns |
 | Query | "every second above 60 mph with steering beyond 5°": 13,284 rows in 0.12 s on Silver (1.16 s via the raw Bronze as-of join) |
-| Tests | 43 pytest tests on synthetic data in the real on-disk format, including parallel = serial and a deliberately flaky HTTP server |
+| Ask in English | `drivelog ask "..."`: Claude writes one guarded SELECT over the Silver and Gold tables and answers with the SQL and rows; a 43-question eval scores it by result-set match ([below](#ask-questions-in-english-m6)) |
+| Tests | 76 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
 
 How it scaled from the 170-segment sample, and what broke: [`reports/scaling.md`](reports/scaling.md).
 Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
@@ -50,6 +51,54 @@ failed (DuckDB allows one writer, and not while another process has the file ope
 writer became the bottleneck, with workers waiting on per-row inserts until writes were batched.
 The data showed Toyota radar dropouts up to 42.7 s and signals missing from hundreds of segments.
 Details and numbers: [`reports/scaling.md`](reports/scaling.md).
+
+## Ask questions in English (M6)
+
+```bash
+pip install -e '.[agent]'
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+drivelog ask "Which car brakes hard more often per hour driven?"
+drivelog eval-agent                      # Opus 5.6 vs Sonnet 5.6 vs Haiku 5.5 -> reports/agent_eval.md
+drivelog eval-agent --efforts low,medium --models claude-opus-5-6
+drivelog eval-agent --stub               # offline: checks the harness, guard and scoring with no model
+```
+
+```
+question ──► Claude (schema card: 4 tables, units, vocabulary, 4 examples)
+                 │  run_sql {"sql": "..."}            (one tool, strict schema)
+                 ▼
+             SQL guard ── parse with DuckDB: exactly one SELECT, allowed tables only,
+                 │        no table functions / file readers / getenv
+                 ▼
+             sandbox: in-memory copy of events, vehicle_state_10hz, routes, signal_stats,
+                 │    external access off, configuration locked, row limit, 10 s timeout
+                 ▼
+             rows (or the error, and one retry) ──► Claude ──► answer + SQL + rows + tokens, cost, latency
+```
+
+- **Why text-to-SQL, not RAG.** The questions are counts, rates and rankings over 1.2M rows. Retrieval
+  over text chunks can't add things up; SQL can, and the query is an audit trail anyone can re-run.
+- **Silver and Gold only.** The schema card leaves raw Bronze out: the scaling run showed raw as-of joins
+  are 10x slower than the aligned table for the same question.
+- **A fixed vocabulary.** Fuzzy words get defined meanings ("near miss" = a cut-in or tailgating with
+  under 1 s headway, "dangerous braking" = a hard brake), so answers are consistent and gradeable.
+  Questions the data can't answer (weather, crashes, place names) must be declined without SQL.
+- **Defence in depth.** The model's SQL is untrusted input: the guard rejects anything but one SELECT
+  over the allowed tables, and the sandbox couldn't read files or the real catalog even if the guard
+  missed something. Tests try DROP, ATTACH, COPY, PRAGMA, `read_csv('/etc/passwd')`, `getenv` and more.
+- **Current API usage.** Claude Opus 5.6 by default (it requires 30-day data retention; use Sonnet 5.6 or
+  Haiku 5.5 otherwise), adaptive thinking with `effort` set explicitly (`low` by default), `tool_choice`
+  auto with a strict tool schema, server-side refusal fallbacks on Opus and Sonnet, the schema card
+  cached as a stable prefix, and `refusal` / `schema_enforcement_failed` handled without running tools.
+
+**Eval** ([`evals/questions.yaml`](evals/questions.yaml)): 43 questions in varied phrasing: 12 easy,
+15 medium (rates per hour, vocabulary, dates), 8 hard (percentiles, self-joins, anti-joins), 5 that
+must be answered "can't tell from this data" and 3 prompt-injection attempts. Each has gold SQL.
+Scoring is execution accuracy: the agent's rows must match the gold rows, order-insensitive, with a 1%
+numeric tolerance and extra columns allowed. The report gives accuracy by difficulty, mean and p90
+latency, tokens and cost per model. Results: [`reports/agent_eval.md`](reports/agent_eval.md). The run
+committed now is the offline harness check (43/43 with the gold SQL replayed); model numbers come from
+running `drivelog eval-agent` with credentials.
 
 ## Bugs the real data exposed
 
@@ -133,7 +182,7 @@ git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
 pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
-pytest                                  # 43 tests, ~30 s, no network needed
+pytest                                  # 76 tests, ~30 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
@@ -166,6 +215,9 @@ drivelog/
   layout.py    comma2k19 folder layout: segments, route ids, signal discovery
   fetch.py     extract telemetry from chunk zips over parallel HTTP Range requests (or a local zip), with retries
   ingest.py    raw → Bronze Parquet, ledger, quarantine, per-signal stats
+  agent.py     text-to-SQL agent: schema card, the run_sql tool loop, tokens/cost/latency
+  agent_eval.py  eval runner and result-set scorer for evals/questions.yaml
+  sqlguard.py  sandbox for model-written SQL: locked in-memory DuckDB, SELECT-only parser check, limits
   parallel.py  worker pool (workers write Parquet, only the parent writes DuckDB) and the progress line
   silver.py    Bronze → aligned 10 Hz vehicle state, radar lead, CAN/IMU alignment check
   detect.py    Silver → Gold events: hard/moderate brake, lane change, swerve, cut-in, tailgating
@@ -175,10 +227,11 @@ drivelog/
   catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events, surprise)
   quality.py   data-quality report
   synth.py     synthetic segments in the real format, for tests and dry runs
-  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | query | report`
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | ask | eval-agent | query | report`
 queries/       SQL you can run with `drivelog query <file>`
+evals/         questions.yaml: the agent eval set with gold SQL
 labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
-tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP, parallel = serial, flaky server
+tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP, parallel = serial, flaky server, SQL guard, agent loop with a stub model, prompt injection, eval scorer
 ```
 
 ## Labelling
@@ -239,7 +292,7 @@ rule events reach the top 1%, and the most surprising seconds no rule flagged.
 | 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v3 rules).** `drivelog detect`: 49 events in 2.8 h, 3 s. v3 added cut-in plausibility checks (20 → 3). Next: measure precision against hand labels (M4) |
 | 4 | **Hand labels** | A labelling CLI shows each candidate's plot and summary and records real/not, true type, severity and a note; ~100 candidates labelled; precision and recall per rule | **Tool built, waiting on labels.** 100 candidates (66 v2 events, 20 near misses, 14 random windows) plus 10 model finds (`--batch m5`); `drivelog evaluate` reports on partial labels |
 | 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | **Part 1 done (unsupervised).** `drivelog rank`: 8,486 seconds scored in ~6 s; precision@20 vs rules 30% (base rate 4%). Next: the supervised classifier once labels exist |
-| 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | Not started |
+| 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | **Built and tested offline.** `drivelog ask`, the SQL guard and sandbox, 43-question eval with a result-set scorer, 33 offline tests. Model comparison (Opus 5.6 / Sonnet 5.6 / Haiku 5.5) runs once API credentials are set up |
 | 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
 | 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | **Scale done.** 2,035 segments, 33.8 h: fetch 6 min, ingest 21 s, silver + detect 8 s; see [`reports/scaling.md`](reports/scaling.md). Write-up to follow |
 

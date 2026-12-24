@@ -11,6 +11,8 @@
   export-labelling  candidates + charts as JSON for the labelling web page
   import-labels     answers from the labelling page -> labels/labels.csv
   evaluate  rule precision/recall from the labels -> reports/rule_eval.md
+  ask       ask a question in plain English; Claude writes and runs guarded SQL
+  eval-agent  score the SQL agent on evals/questions.yaml -> reports/agent_eval.md
   query   run SQL (or a .sql file) against the catalog
   report  write the data-quality report
 """
@@ -18,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -224,6 +227,86 @@ def cmd_import_labels(args):
           f"{s['unsure']} 'not sure' left out, {s['unknown']} for unknown candidates")
 
 
+AUTH_HELP = ("No Claude API credentials found. Sign in once with `ant auth login` "
+             "(or set ANTHROPIC_API_KEY), then run this again. "
+             "ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart")
+
+
+def _client():
+    try:
+        import anthropic
+    except ImportError:
+        sys.exit("the agent needs the anthropic package: pip install -e '.[agent]'")
+    try:
+        return anthropic.Anthropic()
+    except Exception as e:  # no credentials at all
+        sys.exit(f"{AUTH_HELP}\n({type(e).__name__}: {e})")
+
+
+def _auth_failed(res) -> bool:
+    return res.status == "error" and any(k in res.error for k in ("AuthenticationError", "api_key", "auth_token", "credentials"))
+
+
+def cmd_ask(args):
+    from .agent import ask
+    from .sqlguard import Sandbox
+    p = _paths(args)
+    sandbox = Sandbox.from_catalog(p.catalog)
+    res = ask(args.question, sandbox, client=_client(), model=args.model, effort=args.effort,
+              log_path=p.root / "agent_log.jsonl")
+    if _auth_failed(res):
+        sys.exit(f"{AUTH_HELP}\n({res.error})")
+    if args.json:
+        print(json.dumps(res.to_json(), indent=1, default=str))
+        return
+    print(res.answer or f"(no answer: {res.status} {res.error})")
+    if res.sql:
+        print("\nSQL:\n  " + "\n  ".join(res.sql.strip().splitlines()))
+        print("\n" + "\t".join(res.columns))
+        for row in res.rows[: args.limit]:
+            print("\t".join("" if v is None else str(v) for v in row))
+        if len(res.rows) > args.limit:
+            print(f"... {len(res.rows)} rows")
+    print(f"\n-- {res.model} effort={res.effort} | {res.latency_s:.1f} s | {res.model_calls} model calls | "
+          f"{res.input_tokens:,} in + {res.cache_read_tokens:,} cached / {res.output_tokens:,} out tokens | "
+          f"${res.cost_usd:.4f}", file=sys.stderr)
+
+
+def cmd_eval_agent(args):
+    from .agent_eval import GoldReplayClient, load_questions, report_md, run_eval, save_runs
+    from .sqlguard import Sandbox
+    p = _paths(args)
+    qs = load_questions(Path(args.questions))
+    if args.ids:
+        keep = set(args.ids.split(","))
+        qs = [q for q in qs if q["id"] in keep]
+    sandbox = Sandbox.from_catalog(p.catalog)
+    client = GoldReplayClient(qs) if args.stub else _client()
+    runs = []
+    for model in args.models.split(","):
+        for effort in args.efforts.split(","):
+            print(f"== {model} effort={effort} ({len(qs)} questions)", flush=True)
+            if not args.stub:  # fail fast on missing credentials, before 40 questions of errors
+                from .agent import ask
+                probe = ask(qs[0]["question"], sandbox, client=client, model=model, effort=effort)
+                if _auth_failed(probe):
+                    sys.exit(f"{AUTH_HELP}\n({probe.error})")
+            run = run_eval(qs, sandbox, client, model if not args.stub else f"stub (gold replay)", effort,
+                           log_path=None if args.stub else p.root / "agent_log.jsonl")
+            print(f"   accuracy {run['accuracy']:.0%} ({run['correct']}/{run['n']}), mean latency "
+                  f"{run['latency_mean_s']} s, cost ${run['cost_usd']:.3f}", flush=True)
+            runs.append(run)
+            if args.stub:
+                break
+        if args.stub:
+            break
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(report_md(runs, stub=args.stub))
+    save_runs(runs, out.with_suffix(".json"))
+    print(f"-- report written to {out}", file=sys.stderr)
+
+
 def cmd_query(args):
     from .catalog import connect
     sql = Path(args.sql).read_text() if args.sql.endswith(".sql") else args.sql
@@ -321,6 +404,21 @@ def main(argv=None):
     im = sub.add_parser("import-labels"); im.set_defaults(fn=cmd_import_labels)
     im.add_argument("--from", dest="src", required=True, help="answers saved by the labelling page (JSON)")
     im.add_argument("--labels", default="labels")
+
+    ak = sub.add_parser("ask"); ak.set_defaults(fn=cmd_ask)
+    ak.add_argument("question")
+    ak.add_argument("--model", default="claude-opus-5-6", help="claude-opus-5-6 (default), claude-sonnet-5-6, claude-haiku-5-5")
+    ak.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"])
+    ak.add_argument("--limit", type=int, default=20, help="rows to print")
+    ak.add_argument("--json", action="store_true", help="print the full result as JSON")
+
+    ea = sub.add_parser("eval-agent"); ea.set_defaults(fn=cmd_eval_agent)
+    ea.add_argument("--models", default="claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5")
+    ea.add_argument("--efforts", default="low", help="comma-separated, e.g. low,medium")
+    ea.add_argument("--questions", default="evals/questions.yaml")
+    ea.add_argument("--ids", help="only these question ids, comma-separated")
+    ea.add_argument("--stub", action="store_true", help="offline: replay the gold SQL instead of calling a model (tests the harness)")
+    ea.add_argument("--out", default="reports/agent_eval.md")
 
     q = sub.add_parser("query"); q.set_defaults(fn=cmd_query)
     q.add_argument("sql", help="SQL text or path to a .sql file")

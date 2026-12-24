@@ -26,3 +26,4 @@ __pycache__/
 labels/web/
 !reports/scaling.md
 !reports/full_run.log
+!reports/agent_eval.md
