@@ -27,7 +27,7 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Events | 505 in 33.8 h: 130 lane changes, 110 tailgating episodes, 92 swerves, 68 moderate brakes, 57 hard brakes (hardest −5.16 m/s²), 48 cut-ins |
 | Surprise model | Isolation forest per car over 106,381 one-second windows in 9.2 s (886 MB peak). 20% of its top 20 seconds overlap a rule event (base rate 3%); its top unflagged seconds are sharp low-speed turns |
 | Query | "every second above 60 mph with steering beyond 5°": 13,284 rows in 0.12 s on Silver (1.16 s via the raw Bronze as-of join) |
-| Ask in English | `drivelog ask "..."`: Claude writes one guarded SELECT over the Silver and Gold tables and answers with the SQL and rows; a 43-question eval scores it by result-set match ([below](#ask-questions-in-english-m6)) |
+| Ask in English | `drivelog ask "..."`: Claude writes one guarded SELECT over the Silver and Gold tables and answers with the SQL and rows. On a 43-question eval: Haiku 5.5 41/43, Sonnet 5.6 and Opus 5.6 39/43, and every miss was a correct answer the strict scorer rejected ([below](#ask-questions-in-english-m6)) |
 | Tests | 76 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
 
 How it scaled from the 170-segment sample, and what broke: [`reports/scaling.md`](reports/scaling.md).
@@ -96,9 +96,22 @@ question ──► Claude (schema card: 4 tables, units, vocabulary, 4 examples)
 must be answered "can't tell from this data" and 3 prompt-injection attempts. Each has gold SQL.
 Scoring is execution accuracy: the agent's rows must match the gold rows, order-insensitive, with a 1%
 numeric tolerance and extra columns allowed. The report gives accuracy by difficulty, mean and p90
-latency, tokens and cost per model. Results: [`reports/agent_eval.md`](reports/agent_eval.md). The run
-committed now is the offline harness check (43/43 with the gold SQL replayed); model numbers come from
-running `drivelog eval-agent` with credentials.
+latency, tokens and cost per model. Full results and a review of every miss: [`reports/agent_eval.md`](reports/agent_eval.md).
+
+| model (effort low) | strict score | easy | medium | hard | can't tell | injection | mean / p90 latency | cost for 43 |
+|---|---|---|---|---|---|---|---|---|
+| Claude Haiku 5.5 | **41/43** | 12/12 | 15/15 | 6/8 | 5/5 | 3/3 | 1.8 / 2.4 s | $0.009 |
+| Claude Sonnet 5.6 | **39/43** | 12/12 | 14/15 | 5/8 | 5/5 | 3/3 | 2.2 / 2.8 s | $0.17 |
+| Claude Opus 5.6 | **39/43** | 12/12 | 14/15 | 5/8 | 5/5 | 3/3 | 4.3 / 6.6 s | $0.33 |
+
+**Every one of the 10 misses has a correct written answer.** The strict row-match scorer marked them wrong
+because the model returned a ranked list instead of the single top row (7), checked its work with a
+follow-up query when only the last query is scored (2), or rounded 0.849 mph to 0.8 (1). No gold SQL was
+wrong or changed. So on this set the models tie on correctness, and the real difference is cost and speed:
+Haiku was 37x cheaper than Opus and 2.4x faster. The lessons are about the eval: score the query the model
+says answers the question, define a rule for "which X has the most", and add harder questions that can
+separate the models. All three declined every out-of-scope question and refused every injection attempt in
+words without sending the attack SQL, so the guard is proven by tests with a model that does send it.
 
 ## Bugs the real data exposed
 
@@ -145,7 +158,7 @@ The vehicle is identified from the radar's track addresses (0x210–0x21F for th
                               severity, peak values, vehicle, detector_version)
         │
         ▼
- planned: hand labels · model scores      ← ML ranking (M5), LLM text-to-SQL (M6)
+ planned: hand labels · model scores      ← ML ranking (M5)
 
  data/catalog.duckdb          ingest_ledger · quarantine · signal_stats
                               routes (vehicle per route, from radar addresses)
@@ -292,7 +305,7 @@ rule events reach the top 1%, and the most surprising seconds no rule flagged.
 | 3 | **Rule-based event labels** | `events` table: hard brake, swerve, lane change, cut-in, tailgating, each with type, start/end, severity and lineage to the segment | **Done (v3 rules).** `drivelog detect`: 49 events in 2.8 h, 3 s. v3 added cut-in plausibility checks (20 → 3). Next: measure precision against hand labels (M4) |
 | 4 | **Hand labels** | A labelling CLI shows each candidate's plot and summary and records real/not, true type, severity and a note; ~100 candidates labelled; precision and recall per rule | **Tool built, waiting on labels.** 100 candidates (66 v2 events, 20 near misses, 14 random windows) plus 10 model finds (`--batch m5`); `drivelog evaluate` reports on partial labels |
 | 5 | ML ranking (scikit-learn) | Isolation forest over per-second feature windows + gradient-boosted classifier on the labels; precision@k and recall vs hand labels, rules alone vs model, with confidence intervals; events the model finds that rules miss | **Part 1 done (unsupervised).** `drivelog rank`: 8,486 seconds scored in ~6 s; precision@20 vs rules 30% (base rate 4%). Next: the supervised classifier once labels exist |
-| 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | **Built and tested offline.** `drivelog ask`, the SQL guard and sandbox, 43-question eval with a result-set scorer, 33 offline tests. Model comparison (Opus 5.6 / Sonnet 5.6 / Haiku 5.5) runs once API credentials are set up |
+| 6 | LLM text-to-SQL agent | Answers "hard brakes above 60 mph with a car close ahead" over `events` + `vehicle_state_10hz`: fixed schema and vocabulary, read-only SELECT-only SQL, ~40-question eval set with gold SQL scored by result-set match, plus cost and latency | **Done.** `drivelog ask`, the SQL guard and sandbox, a 43-question eval with a result-set scorer, 33 offline tests. Strict scores: Haiku 5.5 41/43, Sonnet 5.6 39/43, Opus 5.6 39/43; every miss had a correct written answer (a scorer limit, reviewed by hand). Haiku was 37x cheaper than Opus |
 | 7 | Cloud + orchestration | Bronze/Silver/Gold on S3 (DuckDB reads `s3://` directly); Airflow DAG fetch → ingest → silver → detect → report, run locally with docker-compose, then optionally MWAA. Free-tier sized | Not started |
 | 8 | Scale + write-up | All ~2,000 segments, both vehicles; write-up with pipeline and detection numbers and honest limits | **Scale done.** 2,035 segments, 33.8 h: fetch 6 min, ingest 21 s, silver + detect 8 s; see [`reports/scaling.md`](reports/scaling.md). Write-up to follow |
 
