@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driving event explorer</title>
+<meta name="claude:search" content="An explorer for 505 driving events (hard brakes, cut-ins, tailgating, lane changes, swerves) found by rules in 33.8 hours of real comma2k19 car telemetry. Filter by type, car, speed, severity and anomaly score, open an event to see its speed, braking, steering and radar chart with plain-English numbers, and trace it back to the exact SQL and sensor signals. Dark navy dashboard with sparklines and summary bar charts.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0a2540;--panel:#0f2f52;--line:#1d4570;--ink:#ffffff;--soft:#b9cde3;--sky:#8fd3ff;--pink:#ff5c8a;--ok:#6be3a8;--yel:#ffd166;--org:#ff9f43;--vio:#c49bff}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+button,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--sky);outline-offset:2px}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
+h1{font-size:clamp(30px,5vw,48px);line-height:1.05;font-weight:800;margin:0 0 12px;max-width:22ch}
+h2{font-size:24px;line-height:1.15;margin:0 0 6px}
+h3{font-size:16px;margin:0 0 8px}
+.lede{color:var(--soft);font-size:17px;max-width:70ch;margin:0}
+header{padding:28px 0 18px}
+.figs{display:flex;flex-wrap:wrap;gap:12px 36px;margin:20px 0 0}
+.figs b{display:block;font-size:clamp(28px,4vw,40px);font-weight:800;line-height:1.05}
+.figs span{color:var(--soft);font-size:14px}
+.cap{color:var(--soft);font-size:14px;margin:6px 0 0}
+.band{padding:22px 0;border-top:1px solid var(--line)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:24px}
+.panel{background:var(--panel);border-radius:14px;padding:16px}
+.rate{display:grid;grid-template-columns:8.5em minmax(0,1fr);gap:2px 10px;align-items:center;margin:0 0 10px;font-size:14px}
+.rate .n{grid-row:span 2;font-weight:600;font-size:15px}
+.rate .bar{display:flex;align-items:center;gap:8px;height:18px}
+.rate .bar i{display:block;height:14px;border-radius:3px;flex:none}
+.rate .bar.t i{opacity:.55}
+.rate .bar span{color:var(--soft);font-size:13px;white-space:nowrap}
+.hists{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
+.hist .cols{display:flex;align-items:flex-end;gap:2px;height:60px;border-bottom:1px solid var(--line)}
+.hist .cols i{flex:1;background:var(--sky);border-radius:2px 2px 0 0;min-height:1px}
+.hist .ax{display:flex;justify-content:space-between;color:var(--soft);font-size:13px}
+.hist h3{font-size:14px;margin:0 0 4px}
+.filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px 14px;margin:12px 0}
+.filters label{display:grid;gap:4px;font-size:14px;color:var(--soft)}
+select{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:8px 10px;font-size:16px;color:var(--ink)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0}
+.chips button{min-height:44px;padding:8px 14px;border-radius:22px;border:1px solid var(--line);background:none;font-size:15px;display:flex;align-items:center;gap:8px}
+.chips button i{width:10px;height:10px;border-radius:50%}
+.chips button[aria-pressed=true]{background:var(--ink);color:#06213b;border-color:var(--ink);font-weight:600}
+.count{font-weight:700;margin:6px 0}
+.ghost{background:none;border:1px solid var(--line);border-radius:10px;min-height:44px;padding:8px 14px}
+.explore{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+@media(min-width:1000px){.explore{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}#detail{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow-y:auto}}
+#list{display:grid;gap:8px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) 96px;gap:4px 12px;align-items:center;text-align:left;width:100%;background:var(--panel);border:2px solid transparent;border-radius:12px;padding:10px 12px;min-height:64px}
+.row[aria-current=true]{border-color:var(--sky)}
+.row .t{font-weight:700;display:flex;align-items:center;gap:8px}
+.row .t i{width:10px;height:10px;border-radius:50%;flex:none}
+.row .m{color:var(--soft);font-size:13px;grid-column:1}
+.row svg{grid-row:1/span 2;grid-column:2;width:96px;height:36px}
+#detail{background:var(--panel);border-radius:14px;padding:16px}
+#detail .back{display:none}
+@media(max-width:999px){#detail .back{display:inline-flex;align-items:center}}
+#chart{width:100%;display:block;background:var(--bg);border-radius:12px}
+.desc{font-size:17px;margin:10px 0 14px;max-width:70ch}
+.g{margin:0 0 14px}
+.g .top{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 10px;font-size:15px}
+.g .lvl{font-weight:700}
+.g .track{position:relative;display:flex;height:12px;border-radius:6px;margin:6px 0 2px}
+.g .track span{height:100%}
+.g .track span:first-child{border-radius:6px 0 0 6px}.g .track span:last-child{border-radius:0 6px 6px 0}
+.g .mark{position:absolute;top:-5px;width:4px;height:22px;background:#fff;border-radius:2px;box-shadow:0 0 0 2px var(--panel);transform:translateX(-2px)}
+.g .names{display:flex;font-size:13px;color:var(--soft)}
+.g .names span{overflow:hidden;white-space:nowrap;padding-right:2px}
+.g .sub{font-size:14px;color:var(--soft);margin-top:2px}
+.facts{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;font-size:15px;margin:4px 0 0}
+.facts dt{color:var(--soft)}.facts dd{margin:0;font-weight:600;text-align:right}
+.lin{display:grid;grid-template-columns:9em minmax(0,1fr);gap:4px 12px;font-size:14px;margin:0}
+.lin dt{color:var(--soft)}.lin dd{margin:0;overflow-wrap:anywhere}
+pre{background:var(--bg);border-radius:10px;padding:12px;font-size:13px;line-height:1.45;margin:6px 0 0;white-space:pre}
+.copy{float:right;min-height:36px;padding:4px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel);font-size:13px}
+.sec{margin-top:18px}
+.qa{display:grid;gap:14px}
+.qa article{background:var(--panel);border-radius:14px;padding:16px}
+.qa .q{font-size:18px;font-weight:700;margin:0 0 6px}
+.qa .a{margin:8px 0 0;max-width:75ch}
+.qa .meta{color:var(--soft);font-size:13px;margin-top:6px}
+.badge{display:inline-block;font-size:13px;font-weight:700;padding:1px 9px;border-radius:999px;background:var(--ok);color:#06281a}
+#loading{color:var(--soft)}
+footer{padding:24px 0 40px;color:var(--soft);font-size:14px;border-top:1px solid var(--line)}
+footer a{color:var(--sky)}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1 id="title">505 driving moments worth a second look, in 33.8 hours of real driving</h1>
+  <p class="lede">Every event the pipeline's rules found in the public comma2k19 dataset: two cars, a Honda Civic and a Toyota RAV4, mostly on California highways in 2018. Filter them, open one to see what the car did, and trace it back to the exact data and SQL behind it.</p>
+  <div class="figs" id="figs"></div>
+  <p id="loading">Loading events…</p>
+</header>
+
+<section class="band">
+  <div class="two">
+    <div class="panel">
+      <h2>Events per hour of driving</h2>
+      <p class="cap" style="margin:0 0 12px">Per hour, so the cars compare fairly: the Honda has 4x as much driving. Solid bar Honda Civic, faded bar Toyota RAV4.</p>
+      <div id="rates"></div>
+    </div>
+    <div class="panel">
+      <h2>How severe they were</h2>
+      <p class="cap" style="margin:0 0 12px">Each type in its own unit: braking in m/s², cut-ins by how far the gap dropped, tailgating by the closest gap (lower is closer), lane changes by turning rate, swerves by how fast the wheel turned.</p>
+      <div class="hists" id="hists"></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="events">
+  <h2>Explore the events</h2>
+  <div class="chips" id="types" role="group" aria-label="Event type"></div>
+  <div class="filters">
+    <label>Car<select id="f-car"><option value="">Both cars</option><option>Honda Civic</option><option>Toyota RAV4</option></select></label>
+    <label>Speed<select id="f-speed"><option value="">Any speed</option><option value="0-25">Under 25 mph</option><option value="25-45">25–45 mph</option><option value="45-65">45–65 mph</option><option value="65-999">65 mph and up</option></select></label>
+    <label>Severity (within its type)<select id="f-sev"><option value="0">Any</option><option value="50">Top half</option><option value="75">Top quarter</option><option value="90">Top 10%</option></select></label>
+    <label>Car ahead<select id="f-lead"><option value="">Either</option><option value="yes">A car was ahead</option><option value="no">No car ahead</option></select></label>
+    <label>Surprise score (ML)<select id="f-sur"><option value="0">Any</option><option value="90">Top 10% unusual</option><option value="99">Top 1% unusual</option><option value="99.9">Top 0.1% unusual</option></select></label>
+    <label>Sort by<select id="f-sort"><option value="sevpct">Most severe first</option><option value="surprise">Most unusual first</option><option value="mph">Fastest first</option><option value="dur">Longest first</option><option value="date">Date</option></select></label>
+  </div>
+  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px"><p class="count" id="count"></p><button class="ghost" id="reset" type="button">Clear filters</button></div>
+  <p class="cap" style="margin:0 0 12px">Surprise score: an isolation forest scored every second of driving for how unusual it was, compared with that car's own driving, without seeing the rules. An event's score is its most unusual second.</p>
+  <div class="explore">
+    <div><div id="list"></div><p><button class="ghost" id="more" type="button" hidden>Show more</button></p></div>
+    <article id="detail" aria-live="polite"><p class="cap">Pick an event to see what the car did.</p></article>
+  </div>
+</section>
+
+<section class="band" id="agent">
+  <h2>Questions answered by the AI agent</h2>
+  <p class="lede" style="margin-bottom:14px">The pipeline also has a text-to-SQL agent: Claude turns a plain-English question into one guarded SELECT over these same tables. These are real recorded runs from its 43-question eval (Claude Opus 5.6, effort low). This page can't call the model; it shows what it did.</p>
+  <div class="qa" id="qa"></div>
+</section>
+</div>
+<footer><div class="wrap">Data: comma2k19 (MIT licence), processed by the drive-log-mining pipeline: rules v3, Silver 10 Hz table, isolation-forest ranking. Events are what simple rules flagged, not confirmed by a person. Source: <a href="https://github.com/kavyaseb/drive-log-mining">github.com/kavyaseb/drive-log-mining</a></div></footer>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const TYPES = {
+  hard_brake: {name: "Hard brake", col: "#ff5c8a", unit: "m/s² peak braking", short: "m/s²", sev: e => e.sev},
+  moderate_brake: {name: "Firm brake", col: "#ff9f43", unit: "m/s² peak braking", short: "m/s²", sev: e => e.sev},
+  cut_in: {name: "Cut-in", col: "#c49bff", unit: "m the gap dropped", short: "m drop", sev: e => e.sev},
+  tailgating: {name: "Tailgating", col: "#ffd166", unit: "s closest gap", short: "s gap", sev: e => e.headway, lowWorse: true},
+  lane_change: {name: "Lane change", col: "#8fd3ff", unit: "°/s peak turning rate", short: "°/s yaw", sev: e => e.sev},
+  swerve: {name: "Swerve", col: "#6be3a8", unit: "°/s fastest wheel turn", short: "°/s wheel", sev: e => e.sev},
+};
+const ORDER = Object.keys(TYPES);
+const RULES = {
+  hard_brake: "Braking past 3.0 m/s² for at least 0.5 s; runs under 1 s apart merge. Severity = peak deceleration.",
+  moderate_brake: "Braking past 2.5 m/s² for at least 0.5 s, not already a hard brake. Severity = peak deceleration.",
+  lane_change: "Yaw rate with the road's curve removed shows two opposite turns (each over 0.8°/s for 0.6 s), 2.5–10 s in all, a sideways shift of 1.5–7 m, above 25 mph.",
+  swerve: "Steering rate 25°/s or more above 40 mph, the wheel back within 1.5 s, not inside a lane change.",
+  cut_in: "The radar's lead car changes and the new one is at least 10 m closer and under 30 m, above 25 mph; the old car was under 80 m away, the new one isn't pulling away, we weren't changing lanes or on a sharp curve.",
+  tailgating: "Time gap to the car ahead (distance ÷ speed) under 0.8 s for at least 3 s, above 30 mph.",
+};
+const PANELS = [
+  {k: "speed_mph", label: "Speed (mph)"},
+  {k: "accel_mps2", label: "Acceleration (m/s², braking below 0)", zero: true},
+  {k: "steering_deg", label: "Steering wheel (°, left above 0)", zero: true},
+  {k: "lead_dist_m", label: "Distance to the car ahead (m)", empty: "no car ahead"},
+];
+let H = {}, EV = [], SER = null, serLoading = null, shown = 30, cur = null;
+const types = new Set(ORDER);
+
+async function getJSON(url, onProgress) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + ": " + r.status);
+  const reader = r.body.getReader(), parts = []; let got = 0;
+  for (;;) { const {done, value} = await reader.read(); if (done) break; parts.push(value); got += value.length; onProgress?.(got); }
+  const buf = new Uint8Array(got); let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+  return JSON.parse(new TextDecoder().decode(buf));
+}
+const mb = n => (n / 1e6).toFixed(2) + " MB";
+
+// ---------- summary ----------
+function summary() {
+  const hrs = Object.values(H.hours).reduce((a, b) => a + b, 0);
+  $("figs").innerHTML = [[EV.length, "events found by the rules"], [hrs.toFixed(1), "hours of driving"],
+    [(EV.length / hrs).toFixed(1), "events per hour"], [H.segments.toLocaleString(), "one-minute segments"]]
+    .map(([b, s]) => `<div><b>${esc(b)}</b><span>${esc(s)}</span></div>`).join("");
+  const cars = ["Honda Civic", "Toyota RAV4"];
+  const rate = (t, car) => EV.filter(e => e.type === t && e.car === car).length / (H.hours[car] || 1);
+  const mx = Math.max(...ORDER.flatMap(t => cars.map(c => rate(t, c))));
+  $("rates").innerHTML = ORDER.map(t => `<div class="rate"><span class="n">${esc(TYPES[t].name)}</span>` +
+    cars.map((c, j) => { const v = rate(t, c); return `<div class="bar ${j ? "t" : ""}"><i style="width:${Math.max(.5, v / mx * 72)}%;background:${TYPES[t].col}"></i><span>${esc(c.split(" ")[0])} ${v.toFixed(1)}/h</span></div>`; }).join("") + `</div>`).join("");
+  $("hists").innerHTML = ORDER.map(t => {
+    const v = EV.filter(e => e.type === t).map(TYPES[t].sev).filter(x => x != null);
+    if (!v.length) return "";
+    const lo = Math.min(...v), hi = Math.max(...v), n = 12, bins = Array(n).fill(0);
+    v.forEach(x => bins[Math.min(n - 1, Math.floor((x - lo) / ((hi - lo) || 1) * n))]++);
+    const bm = Math.max(...bins), f = x => hi - lo < 5 ? x.toFixed(1) : Math.round(x);
+    return `<div class="hist"><h3>${esc(TYPES[t].name)} · ${v.length}</h3><div class="cols">${bins.map(b => `<i style="height:${b / bm * 100}%;background:${TYPES[t].col}" title="${b}"></i>`).join("")}</div>
+      <div class="ax"><span>${f(lo)}</span><span>${esc(TYPES[t].short)}</span><span>${f(hi)}</span></div></div>`;
+  }).join("");
+}
+
+// ---------- filters and list ----------
+function sevPct() {
+  for (const t of ORDER) {
+    const list = EV.filter(e => e.type === t), lw = TYPES[t].lowWorse;
+    const v = list.map(e => TYPES[t].sev(e) ?? (lw ? Infinity : -Infinity)).sort((a, b) => a - b);
+    list.forEach(e => { const x = TYPES[t].sev(e) ?? (lw ? Infinity : -Infinity);
+      const below = lw ? v.filter(y => y > x).length : v.filter(y => y < x).length;
+      e.sevpct = list.length > 1 ? below / (list.length - 1) * 100 : 100; });
+  }
+}
+function filtered() {
+  const car = $("f-car").value, sp = $("f-speed").value, sev = +$("f-sev").value, lead = $("f-lead").value, sur = +$("f-sur").value;
+  const [a, b] = sp ? sp.split("-").map(Number) : [-1, 1e9];
+  const out = EV.filter(e => types.has(e.type) && (!car || e.car === car) && (e.mph ?? 0) >= a && (e.mph ?? 0) < b &&
+    e.sevpct >= sev - 1e-9 && (!lead || (lead === "yes") === (e.lead != null)) && (!sur || (e.surprise ?? -1) >= sur));
+  const k = $("f-sort").value;
+  const key = {sevpct: e => -e.sevpct, surprise: e => -(e.surprise ?? -1), mph: e => -(e.mph ?? 0), dur: e => -(e.dur ?? 0), date: e => 0}[k];
+  return out.sort((x, y) => key(x) - key(y) || (x.date + x.start + x.t0 < y.date + y.start + y.t0 ? -1 : 1));
+}
+function sparkSvg(e) {
+  const v = e.spark, fin = v.filter(x => x != null);
+  if (!fin.length) return `<svg viewBox="0 0 96 36" aria-hidden="true"><text x="48" y="22" fill="#b9cde3" font-size="11" text-anchor="middle">no car ahead</text></svg>`;
+  let lo = Math.min(...fin), hi = Math.max(...fin); if (hi - lo < 1) { lo -= .5; hi += .5; }
+  let d = "", pen = false;
+  v.forEach((x, j) => { if (x == null) { pen = false; return; } d += (pen ? "L" : "M") + (2 + j / (v.length - 1 || 1) * 92).toFixed(1) + " " + (32 - (x - lo) / (hi - lo) * 28).toFixed(1); pen = true; });
+  return `<svg viewBox="0 0 96 36" aria-hidden="true"><path d="${d}" fill="none" stroke="${TYPES[e.type].col}" stroke-width="2" stroke-linejoin="round"/></svg>`;
+}
+const sevTxt = e => e.type === "tailgating" ? `${e.headway?.toFixed(2)} s gap` : `${e.sev >= 10 ? Math.round(e.sev) : e.sev.toFixed(1)} ${TYPES[e.type].short}`;
+function renderList(keep) {
+  const f = filtered();
+  if (!keep) shown = 30;
+  $("count").textContent = `${f.length} of ${EV.length} events`;
+  $("list").innerHTML = f.slice(0, shown).map(e => `<button class="row" type="button" data-id="${esc(e.id)}" aria-current="${cur === e.id}">
+    <span class="t"><i style="background:${TYPES[e.type].col}"></i>${esc(TYPES[e.type].name)} · ${esc(e.mph ?? "–")} mph</span>
+    <span class="m">${esc(e.car)} · ${esc(e.date)} · ${esc(sevTxt(e))}${e.surprise != null ? ` · unusual: top ${esc(Math.max(0.1, 100 - e.surprise).toFixed(1))}%` : ""}</span>${sparkSvg(e)}</button>`).join("")
+    || `<p class="cap">No events match. Try clearing a filter.</p>`;
+  $("more").hidden = f.length <= shown;
+  $("more").textContent = `Show ${Math.min(30, f.length - shown)} more`;
+}
+function chipsUI() {
+  $("types").innerHTML = ORDER.map(t => `<button type="button" data-t="${t}" aria-pressed="${types.has(t)}"><i style="background:${TYPES[t].col}"></i>${esc(TYPES[t].name)} <span>${EV.filter(e => e.type === t).length}</span></button>`).join("");
+}
+
+// ---------- detail ----------
+function draw(c, s) {
+  const svg = $("chart"); if (!svg) return;
+  const W = svg.clientWidth || 600, ph = W < 500 ? 70 : 84, gap = 26, top = 8, bot = 42, L = 8, R = 44;
+  const Hh = top + PANELS.length * (ph + gap) + bot - gap + 18;
+  svg.setAttribute("viewBox", `0 0 ${W} ${Hh}`); svg.setAttribute("height", Hh);
+  const t = s.t_rel, t0 = t[0], t1 = t[t.length - 1], x = v => L + (v - t0) / (t1 - t0 || 1) * (W - L - R);
+  let out = "";
+  PANELS.forEach((p, n) => {
+    const y0 = top + 18 + n * (ph + gap), vals = s[p.k], fin = vals.filter(v => v != null);
+    let lo = fin.length ? Math.min(...fin) : 0, hi = fin.length ? Math.max(...fin) : 1;
+    if (p.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+    if (hi - lo < 1) { const m = (hi + lo) / 2; lo = m - .5; hi = m + .5; }
+    const pad = (hi - lo) * .08; lo -= pad; hi += pad;
+    const y = v => y0 + (hi - v) / (hi - lo) * ph, f = v => Math.abs(hi - lo) > 20 ? Math.round(v) : Math.round(v * 10) / 10;
+    out += `<rect x="${x(s.span[0])}" y="${y0}" width="${Math.max(2, x(s.span[1]) - x(s.span[0]))}" height="${ph}" fill="${TYPES[c.type].col}" opacity=".22"/>`;
+    out += `<rect x="${L}" y="${y0}" width="${W - L - R}" height="${ph}" fill="none" stroke="#1d4570"/>`;
+    out += `<text x="${L}" y="${y0 - 6}" fill="#b9cde3" font-size="13">${esc(p.label)}</text>`;
+    if (p.zero && lo < 0 && hi > 0) out += `<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="#b9cde3" stroke-dasharray="3 3" opacity=".6"/>`;
+    out += `<text x="${W - R + 6}" y="${y0 + 11}" fill="#b9cde3" font-size="12">${esc(f(hi))}</text><text x="${W - R + 6}" y="${y0 + ph}" fill="#b9cde3" font-size="12">${esc(f(lo))}</text>`;
+    let d = "", pen = false;
+    vals.forEach((v, j) => { if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + x(t[j]).toFixed(1) + " " + y(v).toFixed(1); pen = true; });
+    out += d ? `<path d="${d}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>`
+             : `<text x="${(W - R + L) / 2}" y="${y0 + ph / 2 + 5}" fill="#b9cde3" font-size="13" text-anchor="middle">${esc(p.empty || "no data")}</text>`;
+  });
+  const yb = top + 18 + PANELS.length * (ph + gap) - gap, step = (t1 - t0) > 20 ? 6 : (t1 - t0) > 14 ? 4 : 2;
+  for (let v = Math.ceil(t0 / step) * step; v <= t1; v += step) out += `<text x="${x(v)}" y="${yb + 16}" fill="#b9cde3" font-size="12" text-anchor="middle">${v}s</text>`;
+  out += `<text x="${x((s.span[0] + s.span[1]) / 2)}" y="${yb + 32}" fill="${TYPES[c.type].col}" font-size="12" text-anchor="middle">shaded = the event</text>`;
+  svg.innerHTML = out;
+}
+const GREEN="#6be3a8", YELLOW="#ffd166", ORANGE="#ff9f43", RED="#ff5c8a", GREY="#6f87a3";
+const GAUGES = {
+  decel: {max:9, bands:[[0,2,"Normal",GREEN],[2,3,"Firm",YELLOW],[3,7,"Hard",ORANGE],[7,9,"Emergency",RED]], fmt:v=>`${v.toFixed(1)} m/s² · ${(v/9.81).toFixed(2)} g`},
+  headway: {max:3, bands:[[0,.5,"Danger",RED],[.5,1,"Tailgate",ORANGE],[1,2,"Close",YELLOW],[2,3,"Safe",GREEN]], fmt:v=>`${v.toFixed(1)} s`},
+  rate: {max:80, bands:[[0,10,"Gentle",GREEN],[10,25,"Quick",YELLOW],[25,60,"Sudden",ORANGE],[60,80,"Violent",RED]], fmt:v=>`${Math.round(v)}°/s`},
+  latg: {max:.7, bands:[[0,.2,"Normal",GREEN],[.2,.3,"Brisk",YELLOW],[.3,.5,"Harsh",ORANGE],[.5,.7,"Severe",RED]], fmt:v=>`${v.toFixed(2)} g`},
+  shift: {max:7, bands:[[0,1.5,"Drift",GREY],[1.5,2.5,"Partial",YELLOW],[2.5,5,"About one lane",GREEN],[5,7,"Over",ORANGE]], fmt:v=>`${v.toFixed(1)} m · ${(v/3.7).toFixed(1)} lanes`},
+  dur: {max:12, bands:[[0,3,"Quick",YELLOW],[3,8,"Typical",GREEN],[8,12,"Slow",GREY]], fmt:v=>`${v.toFixed(1)} s`},
+};
+function gauge(key, label, v, sub) {
+  const G = GAUGES[key];
+  if (v == null || !isFinite(v)) return `<div class="g"><div class="top"><span>${esc(label)}</span><b>not measured</b></div>${sub ? `<div class="sub">${esc(sub)}</div>` : ""}</div>`;
+  const band = G.bands.find(b => v >= b[0] && v < b[1]) || G.bands[G.bands.length - 1], pos = Math.max(0, Math.min(100, v / G.max * 100));
+  const segs = G.bands.map(b => `<span style="width:${(b[1]-b[0])/G.max*100}%;background:${b[3]}"></span>`).join("");
+  const names = G.bands.map(b => { const w = (b[1]-b[0])/G.max*100; return `<span style="width:${w}%">${w >= 11 ? esc(b[2]) : ""}</span>`; }).join("");
+  return `<div class="g"><div class="top"><span>${esc(label)}</span><span><b>${esc(G.fmt(v))}</b> · <span class="lvl" style="color:${band[3]}">${esc(band[2])}${v > G.max ? " (off the scale)" : ""}</span></span></div>
+    <div class="track">${segs}<i class="mark" style="left:${pos}%"></i></div><div class="names">${names}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ""}</div>`;
+}
+const n0 = v => v == null ? "–" : String(Math.round(v));
+const gapTxt = (m, s) => m == null ? "no car ahead" : `${Math.round(m)} m` + (s != null ? ` (${s.toFixed(1)} s)` : "");
+const facts = list => `<dl class="facts">${list.filter(Boolean).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+function statsHtml(c) {
+  const s = c.stats || {}, k = c.type;
+  const speed = ["Speed", s.mph_start === s.mph_end ? `${n0(s.max_mph)} mph` : `${n0(s.mph_start)} → ${n0(s.mph_end)} mph`];
+  const closest = ["Closest distance to the car ahead", s.gap_min_m == null ? "no car ahead" : `${n0(s.gap_min_m)} m (${(s.gap_min_m / 4.5).toFixed(1)} car lengths)`];
+  if (k === "hard_brake" || k === "moderate_brake") return gauge("decel", "Peak braking", s.decel_peak) + gauge("headway", "Closest gap to the car ahead", s.hw_min) + facts([
+    ["Speed", `${n0(s.mph_start)} → ${n0(s.mph_min)} mph (lost ${n0((s.mph_start ?? 0) - (s.mph_min ?? 0))} mph)`],
+    ["Time braking past 3 m/s²", `${(s.s_past_3 ?? 0).toFixed(1)} s`], ["Distance travelled while braking", `${n0(s.brake_dist_m)} m`],
+    ["Car ahead, start → end", `${gapTxt(s.gap_start_m, s.hw_start)} → ${gapTxt(s.gap_end_m, s.hw_end)}`], closest]);
+  if (k === "tailgating") return gauge("headway", "Closest following gap", s.hw_min) + gauge("headway", "Average following gap", s.hw_avg) + facts([
+    ["Time spent under 1 s", `${(s.s_under_1 ?? 0).toFixed(1)} s of ${(s.span_s ?? 0).toFixed(1)} s`], speed, closest,
+    ["Gap, start → end", `${gapTxt(s.gap_start_m)} → ${gapTxt(s.gap_end_m)}`]]);
+  if (k === "cut_in") {
+    const rel = s.rel_mph == null ? "–" : s.rel_mph < -0.5 ? `closing at ${Math.abs(s.rel_mph).toFixed(0)} mph` : s.rel_mph > 0.5 ? `pulling away at ${s.rel_mph.toFixed(0)} mph` : "same speed as us";
+    return gauge("headway", "Gap left by the new car", s.hw_after) + gauge("decel", "Our braking in the 3 s after", s.decel_after) + facts([
+      ["Car ahead, before → after the jump", s.jump_before_m == null ? "–" : `${n0(s.jump_before_m)} m → ${n0(s.jump_after_m)} m`], ["New car's speed vs ours", rel], speed]);
+  }
+  if (k === "lane_change") return gauge("shift", "Sideways shift (estimated)", s.shift_m, "One US lane is about 3.7 m") + gauge("dur", "How long it took", s.span_s) + facts([
+    ["Turning rate left / right", `${(s.yaw_left ?? 0).toFixed(1)} / ${(s.yaw_right ?? 0).toFixed(1)} °/s`], ["Steering wheel moved", `${n0(s.steer_peak)}°`], speed]);
+  return gauge("rate", "Fastest steering-wheel turn", s.rate_peak) + gauge("latg", "Peak sideways force", s.lat_g) + facts([
+    ["How long it lasted", `${(s.span_s ?? 0).toFixed(1)} s`], ["Steering wheel moved", `${n0(s.steer_peak)}°`], speed]);
+}
+function sqlFor(e) {
+  return `-- the event (Gold layer)
+SELECT * FROM events WHERE event_id = '${e.id}';
+
+-- the 10 Hz sensor data it was found in (Silver layer), ±6 s
+SELECT t, speed_mps, accel_mps2, steering_deg, steering_rate_dps,
+       yaw_rate_dps, lead_dist_m, lead_rel_speed, lead_track
+FROM vehicle_state_10hz
+WHERE route_id = '${e.route}' AND segment_num = ${e.segment}
+  AND t BETWEEN ${(e.t0 - 6).toFixed(1)} AND ${(e.t1 + 6).toFixed(1)}
+ORDER BY t;`;
+}
+async function openEv(id, scroll) {
+  const e = EV.find(x => x.id === id); if (!e) return;
+  cur = id;
+  document.querySelectorAll(".row").forEach(r => r.setAttribute("aria-current", r.dataset.id === id));
+  if (location.hash !== "#e" + id) history.replaceState(null, "", "#e" + id);
+  const surTxt = e.surprise == null ? "not scored (too slow to score)" : `${e.surprise.toFixed(1)}th percentile: more unusual than ${e.surprise.toFixed(1)}% of that car's seconds`;
+  $("detail").innerHTML = `<button class="ghost back" id="back" type="button">← Back to the list</button>
+    <p class="cap" style="margin-top:8px">${esc(e.car)} · ${esc(e.date)}, drive started ${esc(e.start)} · minute ${e.segment + 1} of the drive</p>
+    <h2 style="font-size:28px"><span style="color:${TYPES[e.type].col}">${esc(TYPES[e.type].name)}</span> at ${esc(e.mph ?? "–")} mph</h2>
+    <p class="desc">${esc(e.description)}</p>
+    <svg id="chart" role="img" aria-label="Speed, acceleration, steering and distance to the car ahead, 6 seconds either side of the event"></svg>
+    <p class="cap" id="serstat">Loading the chart…</p>
+    <div class="sec"><h3>The numbers</h3>${statsHtml(e)}</div>
+    <div class="sec"><h3>Why the rule flagged it</h3><p style="margin:0">${esc(RULES[e.type])}</p></div>
+    <div class="sec"><h3>Lineage: where this came from</h3><dl class="lin">
+      <dt>Event id</dt><dd><code>${esc(e.id)}</code></dd>
+      <dt>Detector</dt><dd>rules v${esc(e.version)}, type <code>${esc(e.type)}</code></dd>
+      <dt>Route</dt><dd><code>${esc(e.route)}</code></dd>
+      <dt>Segment, time</dt><dd>segment ${e.segment}, t = ${e.t0.toFixed(1)}–${e.t1.toFixed(1)} s on the car's log clock (${esc(e.dur)} s)</dd>
+      <dt>Raw signals</dt><dd>${e.sources.map(esc).join("<br>")}</dd>
+      <dt>Path</dt><dd>raw logs → Bronze Parquet → Silver 10 Hz <code>vehicle_state_10hz</code> → Gold <code>events</code></dd>
+      <dt>Surprise score</dt><dd>${esc(surTxt)}</dd></dl>
+      <div class="sec"><button class="copy" id="copysql" type="button">Copy SQL</button><h3>Reproduce it</h3><pre id="sql">${esc(sqlFor(e))}</pre>
+      <p class="cap">Run it with <code>drivelog query "…"</code> in the repo.</p></div></div>`;
+  $("back").onclick = () => { const r = document.querySelector(`.row[data-id="${CSS.escape(id)}"]`); (r || $("events")).scrollIntoView({block: "center"}); r?.focus(); };
+  $("copysql").onclick = async ev => { try { await navigator.clipboard.writeText(sqlFor(e)); ev.target.textContent = "Copied"; } catch { ev.target.textContent = "Select and copy"; } };
+  if (scroll && matchMedia("(max-width:999px)").matches) $("detail").scrollIntoView({block: "start"});
+  try {
+    if (!SER) { serLoading ??= getJSON("data/series.json", n => { const el = $("serstat"); if (el) el.textContent = `Loading the charts… ${mb(n)}`; })
+      .then(a => (SER = Object.fromEntries(a.map(s => [s.id, s])))); await serLoading; }
+    if (cur !== id) return;
+    const s = SER[id]; $("serstat").textContent = "6 s either side of the event, 5 readings a second.";
+    draw(e, s); chartRO.disconnect(); chartRO.observe($("chart")); drawCur = () => draw(e, s);
+  } catch (err) { $("serstat").textContent = "The chart couldn't load: " + err.message; }
+}
+let drawCur = null;
+const chartRO = new ResizeObserver(() => drawCur?.());
+
+function agent() {
+  $("qa").innerHTML = (H.agent || []).map(a => `<article>
+    <p class="q">“${esc(a.question)}”</p>
+    ${a.sql ? `<pre>${esc(a.sql.replace(/\s+(FROM|WHERE|GROUP BY|ORDER BY|LEFT JOIN|JOIN|SELECT|AND EXISTS|e AS)\b/g, "\n$1"))}</pre>` : `<p class="cap" style="margin:0">No SQL run: the agent recognised the data can't answer this.</p>`}
+    <p class="a">${esc(a.answer)}</p>
+    <p class="meta"><span class="badge">${a.correct ? "scored correct" : "scored wrong"}</span> · ${esc(a.latency_s.toFixed(1))} s · $${esc(a.cost_usd.toFixed(4))}</p></article>`).join("")
+    || `<p class="cap">No recorded agent runs in this export.</p>`;
+}
+
+// ---------- boot ----------
+(async () => {
+  try {
+    const all = await getJSON("data/events.json", n => $("loading").textContent = `Loading events… ${mb(n)}`);
+    H = all[0]; EV = all.slice(1);
+    $("loading").remove();
+    $("title").textContent = `${EV.length} driving moments worth a second look, in ${Object.values(H.hours).reduce((a, b) => a + b, 0).toFixed(1)} hours of real driving`;
+    sevPct(); summary(); chipsUI(); renderList(); agent();
+    const h = location.hash.slice(1);
+    if (h.startsWith("e") && EV.some(e => e.id === h.slice(1))) openEv(h.slice(1));
+  } catch (err) { $("loading").textContent = "The events couldn't load: " + err.message; }
+})();
+$("types").addEventListener("click", ev => {
+  const b = ev.target.closest("button"); if (!b) return;
+  const t = b.dataset.t;
+  if (types.size === ORDER.length) { types.clear(); types.add(t); } else if (types.has(t)) { types.delete(t); if (!types.size) ORDER.forEach(x => types.add(x)); } else types.add(t);
+  chipsUI(); renderList();
+});
+document.querySelectorAll(".filters select").forEach(s => s.addEventListener("change", () => renderList()));
+$("reset").onclick = () => { document.querySelectorAll(".filters select").forEach(s => s.selectedIndex = 0); ORDER.forEach(t => types.add(t)); chipsUI(); renderList(); };
+$("more").onclick = () => { shown += 30; renderList(true); };
+$("list").addEventListener("click", ev => { const r = ev.target.closest(".row"); if (r) openEv(r.dataset.id, true); });
+addEventListener("hashchange", () => { const h = location.hash.slice(1); if (h.startsWith("e") && h.slice(1) !== cur) openEv(h.slice(1), true); });
+}
+</script>
+</body>
+</html>

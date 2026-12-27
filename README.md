@@ -28,7 +28,7 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Surprise model | Isolation forest per car over 106,381 one-second windows in 9.2 s (886 MB peak). 20% of its top 20 seconds overlap a rule event (base rate 3%); its top unflagged seconds are sharp low-speed turns |
 | Query | "every second above 60 mph with steering beyond 5°": 13,284 rows in 0.12 s on Silver (1.16 s via the raw Bronze as-of join) |
 | Ask in English | `drivelog ask "..."`: Claude writes one guarded SELECT over the Silver and Gold tables and answers with the SQL and rows. On a 43-question eval: Haiku 5.5 41/43, Sonnet 5.6 and Opus 5.6 39/43, and every miss was a correct answer the strict scorer rejected ([below](#ask-questions-in-english-m6)) |
-| Tests | 76 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
+| Tests | 78 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
 
 How it scaled from the 170-segment sample, and what broke: [`reports/scaling.md`](reports/scaling.md).
 Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
@@ -113,6 +113,22 @@ says answers the question, define a rule for "which X has the most", and add har
 separate the models. All three declined every out-of-scope question and refused every injection attempt in
 words without sending the attack SQL, so the guard is proven by tests with a model that does send it.
 
+## Event explorer
+
+A browsable page of all 505 events: filters (type, car, speed band, severity within type, car ahead or not,
+isolation-forest surprise percentile), a sortable list with a sparkline per event, events per hour by type and
+car, and severity distributions. Opening an event shows the stacked speed, braking, steering and radar chart,
+plain-English numbers against reference bands, the rule that fired, and its **lineage**: route, segment, time
+range, raw signals, detector version, event id and the SQL that reproduces it. It also shows five recorded
+agent questions with their real SQL and answers.
+
+```bash
+drivelog export-explorer            # -> explorer/data/events.json (0.6 MB) + series.json (1.0 MB, loaded on demand)
+python -m http.server -d explorer   # then open http://localhost:8000
+```
+
+Hosted copy: https://claude.ai/artifact/46FJsCsM77YUEZdFuGnJe9 (viewable once the owner shares it).
+
 ## Bugs the real data exposed
 
 The pipeline was first built against synthetic segments. Real data broke four assumptions:
@@ -195,7 +211,7 @@ git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
 pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
-pytest                                  # 76 tests, ~30 s, no network needed
+pytest                                  # 78 tests, ~30 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
@@ -228,6 +244,7 @@ drivelog/
   layout.py    comma2k19 folder layout: segments, route ids, signal discovery
   fetch.py     extract telemetry from chunk zips over parallel HTTP Range requests (or a local zip), with retries
   ingest.py    raw → Bronze Parquet, ledger, quarantine, per-signal stats
+  explorer.py  export for the event-explorer page (explorer/index.html)
   agent.py     text-to-SQL agent: schema card, the run_sql tool loop, tokens/cost/latency
   agent_eval.py  eval runner and result-set scorer for evals/questions.yaml
   sqlguard.py  sandbox for model-written SQL: locked in-memory DuckDB, SELECT-only parser check, limits
@@ -240,8 +257,9 @@ drivelog/
   catalog.py   DuckDB tables and views (vehicle_state as-of join, vehicle_state_10hz, routes, events, surprise)
   quality.py   data-quality report
   synth.py     synthetic segments in the real format, for tests and dry runs
-  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | ask | eval-agent | query | report`
+  cli.py       `drivelog synth | fetch | ingest | silver | detect | candidates | label | export-labelling | import-labels | rank | evaluate | export-explorer | ask | eval-agent | query | report`
 queries/       SQL you can run with `drivelog query <file>`
+explorer/      index.html: the event-explorer page (its data is exported, not committed)
 evals/         questions.yaml: the agent eval set with gold SQL
 labels/        candidates.csv and labels.csv (hand labels, committed); plots/ is regenerated
 tests/         pytest: layout, idempotency, quarantine, crash/restart, radar scans, silver, events, vehicle id, fetch over HTTP, parallel = serial, flaky server, SQL guard, agent loop with a stub model, prompt injection, eval scorer

@@ -8,6 +8,7 @@
   candidates  pick events, near misses and random windows to hand-label (+ plots)
   label   hand-label candidates (resumable)
   rank      isolation-forest surprise score per second, vs the rules -> reports/surprise.md
+  export-explorer  write events.json + series.json for the event-explorer page
   export-labelling  candidates + charts as JSON for the labelling web page
   import-labels     answers from the labelling page -> labels/labels.csv
   evaluate  rule precision/recall from the labels -> reports/rule_eval.md
@@ -217,6 +218,15 @@ def cmd_export_labelling(args):
     print(f"{n} candidates -> {args.out}")
 
 
+def cmd_export_explorer(args):
+    from .catalog import connect
+    from .explorer import export
+    con = connect(_paths(args).catalog, read_only=True)
+    s = export(con, Path(args.out), Path(args.agent_eval) if args.agent_eval else None)
+    print(f"{s['events']} events -> {args.out} (events.json {s['events_bytes'] / 1e6:.2f} MB, "
+          f"series.json {s['series_bytes'] / 1e6:.2f} MB)")
+
+
 def cmd_import_labels(args):
     from .label import read_csv
     from .labelweb import import_answers
@@ -400,6 +410,10 @@ def main(argv=None):
     ex = sub.add_parser("export-labelling"); ex.set_defaults(fn=cmd_export_labelling)
     ex.add_argument("--labels", default="labels")
     ex.add_argument("--out", default="labels/web/candidates.json")
+
+    xp = sub.add_parser("export-explorer"); xp.set_defaults(fn=cmd_export_explorer)
+    xp.add_argument("--out", default="explorer/data")
+    xp.add_argument("--agent-eval", default="reports/agent_eval.json", help="recorded agent answers to show (skipped if missing)")
 
     im = sub.add_parser("import-labels"); im.set_defaults(fn=cmd_import_labels)
     im.add_argument("--from", dest="src", required=True, help="answers saved by the labelling page (JSON)")
