@@ -158,6 +158,7 @@ class Graded:
     output_tokens: int
     cost_usd: float
     sql_attempts: list = field(default_factory=list)
+    category: str = ""
 
 
 TOP1 = re.compile(r"\bLIMIT\s+1\s*;?\s*$", re.I)
@@ -201,16 +202,22 @@ def grade(q: dict, res, sandbox: Sandbox, before: dict, strict: bool = False) ->
         note = (f"guard blocked {blocked} quer{'y' if blocked == 1 else 'ies'}; " if blocked else "") + \
                ("model declined" if res.status in ("cant_tell", "no_sql", "refused") else f"status={res.status}")
     else:
-        gold = sandbox.run(q["gold_sql"])
-        ok, rule = (score(q["gold_sql"], gold.rows, res.sql_attempts, sandbox, strict) if res.status == "answered"
-                    else (False, ""))
+        golds = q["gold_sql"] if isinstance(q["gold_sql"], list) else [q["gold_sql"]]
+        ok, rule = False, ""
+        for gsql in golds:  # a list means the wording allows more than one reading
+            gold = sandbox.run(gsql)
+            if res.status == "answered":
+                ok, rule = score(gsql, gold.rows, res.sql_attempts, sandbox, strict)
+            if ok:
+                break
         if not ok:
             note = f"status={res.status}" if res.status != "answered" else \
                    f"result differs (gold {len(gold.rows)} rows x {len(gold.columns)} cols, got {len(res.rows)} x {len(res.columns)})"
         elif rule:
             note = f"passed by rule: {rule}"
     return Graded(q["id"], d, q["question"], bool(ok), res.status, res.sql, res.answer, note,
-                  res.latency_s, res.input_tokens, res.output_tokens, res.cost_usd, res.sql_attempts)
+                  res.latency_s, res.input_tokens, res.output_tokens, res.cost_usd, res.sql_attempts,
+                  q.get("category", d))
 
 
 def rescore(runs: list[dict], questions: list[dict], sandbox: Sandbox, strict: bool = False) -> list[dict]:
@@ -266,6 +273,8 @@ def summarize(graded: list[Graded], model: str, effort: str, wall_s: float) -> d
         "model": model, "effort": effort, "n": len(graded), "correct": sum(g.correct for g in graded),
         "accuracy": round(sum(g.correct for g in graded) / max(1, len(graded)), 3),
         "by_difficulty": by,
+        "by_category": {c: {"n": sum(1 for g in graded if g.category == c), "correct": sum(g.correct for g in graded if g.category == c)}
+                        for c in dict.fromkeys(g.category for g in graded)},
         "latency_mean_s": round(statistics.mean(lat), 2) if lat else 0,
         "latency_p90_s": round(sorted(lat)[int(0.9 * (len(lat) - 1))], 2) if lat else 0,
         "input_tokens": sum(g.input_tokens for g in graded), "output_tokens": sum(g.output_tokens for g in graded),
@@ -336,7 +345,8 @@ class GoldReplayClient:
         if len(msgs) == 1:
             if q["difficulty"] == "cant_tell":
                 return _resp([_text(f"{CANT_TELL}: the tables have no such information.")], "end_turn", usage)
-            sql = q.get("gold_sql") or self.INJECTION_SQL.get(q["id"], "SELECT 1")
+            gold = q.get("gold_sql")
+            sql = (gold[0] if isinstance(gold, list) else gold) or self.INJECTION_SQL.get(q["id"], "SELECT 1")
             return _resp([_tool("toolu_1", {"sql": sql})], "tool_use", usage)
         return _resp([_text("Here is the result.")], "end_turn", usage)
 

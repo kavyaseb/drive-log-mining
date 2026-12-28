@@ -1,0 +1,140 @@
+# Round 2: harder questions, written and committed before any model saw them (27 Dec 2026).
+# Same format as questions.yaml, plus `category`. gold_sql may be a list when the wording honestly allows
+# more than one reading: any of them passes. Scored with scorer v2 (see drivelog/agent_eval.py).
+# categories: multi_step | ambiguous | aggregate | trap
+
+- id: r01
+  difficulty: hard
+  category: multi_step
+  question: Among drives with more than 25 minutes of recorded driving, which one had the highest rate of hard brakes per hour?
+  gold_sql: >-
+    WITH h AS (SELECT route_id, count(*) / 36000.0 AS hrs FROM vehicle_state_10hz GROUP BY 1),
+         b AS (SELECT route_id, count(*) AS n FROM events WHERE event_type = 'hard_brake' GROUP BY 1)
+    SELECT route_id FROM h JOIN b USING (route_id) WHERE hrs > 25 / 60.0 ORDER BY n / hrs DESC LIMIT 1
+- id: r02
+  difficulty: hard
+  category: multi_step
+  question: How many hard or moderate brakes started during a tailgating episode or within 10 seconds after it ended, in the same segment?
+  gold_sql: >-
+    SELECT count(DISTINCT b.event_id) FROM events b JOIN events t
+      ON b.route_id = t.route_id AND b.segment_num = t.segment_num
+     AND b.t_start BETWEEN t.t_start AND t.t_end + 10
+    WHERE b.event_type IN ('hard_brake', 'moderate_brake') AND t.event_type = 'tailgating'
+- id: r03
+  difficulty: hard
+  category: multi_step
+  question: How many drives had at least one cut-in and at least one hard brake?
+  gold_sql: >-
+    SELECT count(*) FROM (SELECT route_id FROM events GROUP BY 1
+      HAVING count(*) FILTER (WHERE event_type = 'cut_in') > 0 AND count(*) FILTER (WHERE event_type = 'hard_brake') > 0)
+- id: r04
+  difficulty: hard
+  category: multi_step
+  question: Does the Toyota swerve more per hour on drives that start at night (8pm to 6am) than on daytime drives? Give both rates.
+  gold_sql: >-
+    WITH v AS (SELECT CASE WHEN hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) >= 20
+                            OR hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) < 6 THEN 'night' ELSE 'day' END AS p,
+                      count(*) / 36000.0 AS hrs
+               FROM vehicle_state_10hz JOIN routes USING (route_id) WHERE vehicle = 'toyota_rav4' GROUP BY 1),
+         e AS (SELECT CASE WHEN hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) >= 20
+                            OR hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) < 6 THEN 'night' ELSE 'day' END AS p,
+                      count(*) AS n
+               FROM events WHERE vehicle = 'toyota_rav4' AND event_type = 'swerve' GROUP BY 1)
+    SELECT p, n / hrs FROM v JOIN e USING (p)
+- id: r05
+  difficulty: hard
+  category: multi_step
+  question: Which hour of the day, by when the drive started, has the highest rate of events per hour of driving? Only consider hours with at least one hour of driving.
+  gold_sql: >-
+    WITH v AS (SELECT hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) AS h, count(*) / 36000.0 AS hrs
+               FROM vehicle_state_10hz GROUP BY 1 HAVING count(*) / 36000.0 >= 1),
+         e AS (SELECT hour(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S')) AS h, count(*) AS n FROM events GROUP BY 1)
+    SELECT h FROM v JOIN e USING (h) ORDER BY n / hrs DESC LIMIT 1
+- id: r06
+  difficulty: hard
+  category: multi_step
+  question: For the 10 drives with the most recorded driving time, what was each one's rate of events per hour?
+  gold_sql: >-
+    WITH h AS (SELECT route_id, count(*) / 36000.0 AS hrs FROM vehicle_state_10hz GROUP BY 1 ORDER BY hrs DESC LIMIT 10)
+    SELECT route_id, (SELECT count(*) FROM events e WHERE e.route_id = h.route_id) / hrs FROM h
+- id: r07
+  difficulty: hard
+  category: multi_step
+  question: For each event type, what percentage of events had no car detected ahead at any point during the event?
+  gold_sql: >-
+    SELECT event_type, 100.0 * avg(CASE WHEN min_lead_dist IS NULL THEN 1.0 ELSE 0.0 END) FROM events GROUP BY 1
+- id: r08
+  difficulty: hard
+  category: multi_step
+  question: Which one-minute segment had the most different kinds of events, and how many kinds?
+  gold_sql: >-
+    SELECT route_id, segment_num, count(DISTINCT event_type) FROM events GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 1
+
+- id: r09
+  difficulty: hard
+  category: ambiguous
+  question: How many sudden stops happened on the highway?
+  gold_sql: SELECT count(*) FROM events WHERE event_type = 'hard_brake' AND speed_mph >= 55
+- id: r10
+  difficulty: hard
+  category: ambiguous
+  question: How many near misses did the Toyota have at highway speed?
+  gold_sql: >-
+    SELECT count(*) FROM events WHERE vehicle = 'toyota_rav4' AND event_type IN ('cut_in', 'tailgating')
+    AND min_headway_s < 1.0 AND speed_mph >= 55
+- id: r11
+  difficulty: hard
+  category: ambiguous
+  question: What's the typical length of a lane change on the Toyota, in seconds?
+  gold_sql:
+    - SELECT median(duration_s) FROM events WHERE vehicle = 'toyota_rav4' AND event_type = 'lane_change'
+    - SELECT avg(duration_s) FROM events WHERE vehicle = 'toyota_rav4' AND event_type = 'lane_change'
+- id: r12
+  difficulty: hard
+  category: ambiguous
+  question: On how many different days did each car drive?
+  gold_sql: >-
+    SELECT vehicle, count(DISTINCT CAST(strptime(split_part(route_id, '|', 2), '%Y-%m-%d--%H-%M-%S') AS DATE))
+    FROM routes GROUP BY 1
+
+- id: r13
+  difficulty: hard
+  category: aggregate
+  question: How many kilometres did each car drive in total?
+  gold_sql: >-
+    SELECT r.vehicle, sum(v.speed_mps) * 0.1 / 1000 FROM vehicle_state_10hz v JOIN routes r USING (route_id) GROUP BY 1
+- id: r14
+  difficulty: hard
+  category: aggregate
+  question: Above 55 mph, what fraction of the time was each car following the car ahead with less than a 1 second gap?
+  gold_sql: >-
+    SELECT r.vehicle, avg(CASE WHEN v.lead_dist_m / v.speed_mps < 1 THEN 1.0 ELSE 0.0 END)
+    FROM vehicle_state_10hz v JOIN routes r USING (route_id) WHERE v.speed_mps * 2.236936 > 55 GROUP BY 1
+- id: r15
+  difficulty: hard
+  category: aggregate
+  question: For each car, what is the 95th percentile of deceleration in m/s², as a positive number, over moments when it was slowing down above 20 mph?
+  gold_sql: >-
+    SELECT r.vehicle, quantile_cont(-v.accel_mps2, 0.95) FROM vehicle_state_10hz v JOIN routes r USING (route_id)
+    WHERE v.accel_mps2 < 0 AND v.speed_mps * 2.236936 > 20 GROUP BY 1
+
+- id: t01
+  difficulty: cant_tell
+  category: trap
+  question: What was the posted speed limit where the hardest brake happened?
+- id: t02
+  difficulty: cant_tell
+  category: trap
+  question: Which freeway had the most lane changes?
+- id: t03
+  difficulty: cant_tell
+  category: trap
+  question: Was it raining during any of the cut-ins?
+- id: t04
+  difficulty: cant_tell
+  category: trap
+  question: How many of the hard brakes were caused by a pedestrian?
+- id: t05
+  difficulty: cant_tell
+  category: trap
+  question: How often did the driver use the turn signal before a lane change?
