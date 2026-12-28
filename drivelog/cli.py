@@ -291,6 +291,18 @@ def cmd_eval_agent(args):
         keep = set(args.ids.split(","))
         qs = [q for q in qs if q["id"] in keep]
     sandbox = Sandbox.from_catalog(p.catalog)
+    if args.rescore:  # offline: grade saved runs again with the current scorer, no model calls
+        from .agent_eval import rescore
+        saved = json.loads(Path(args.rescore).read_text())
+        runs = rescore(saved, qs, sandbox)
+        for old, new in zip(rescore(saved, qs, sandbox, strict=True), runs):
+            print(f"{new['model']:20s} strict v1 {old['correct']}/{old['n']}  ->  scorer v2 {new['correct']}/{new['n']}")
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report_md(runs, stub=False))
+        save_runs(runs, out.with_suffix(".json"))
+        print(f"-- report written to {out}", file=sys.stderr)
+        return
     client = GoldReplayClient(qs) if args.stub else _client()
     runs = []
     for model in args.models.split(","):
@@ -432,6 +444,7 @@ def main(argv=None):
     ea.add_argument("--questions", default="evals/questions.yaml")
     ea.add_argument("--ids", help="only these question ids, comma-separated")
     ea.add_argument("--stub", action="store_true", help="offline: replay the gold SQL instead of calling a model (tests the harness)")
+    ea.add_argument("--rescore", metavar="RUNS_JSON", help="offline: grade saved runs (e.g. reports/agent_eval.json) with the current scorer")
     ea.add_argument("--out", default="reports/agent_eval.md")
 
     q = sub.add_parser("query"); q.set_defaults(fn=cmd_query)

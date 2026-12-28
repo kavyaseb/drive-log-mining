@@ -1,5 +1,32 @@
 # Text-to-SQL agent eval
 
+## Re-scored with scorer v2 (offline, no new model calls)
+
+After round 1, I wrote down three scoring rules for the kinds of correct answer the strict scorer
+rejected, then graded the saved round-1 runs again (`drivelog eval-agent --rescore`). Every recorded
+query is re-run in the same sandbox; nothing was sent to a model.
+
+1. **Top-1:** when the gold query ends in `LIMIT 1`, a ranked list passes if its *first* row is the gold row.
+2. **The answering query:** the query the model marks `final` is scored. Round 1 predates that marker, so
+   there every query that ran is a candidate.
+3. **Rounding:** a number shown with d ≥ 1 decimals passes if it equals the gold value rounded to d places.
+
+| model (effort low) | strict v1 | scorer v2 | flipped by rule |
+|---|---|---|---|
+| Claude Haiku 5.5 | 41/43 | **43/43** | top-1: h03 · answering query: h08 |
+| Claude Sonnet 5.6 | 39/43 | **43/43** | top-1: m08, h03, h07 · rounding: h04 |
+| Claude Opus 5.6 | 39/43 | **43/43** | top-1: m02, h03, h07 · answering query: h04 |
+
+Exactly the 10 answers the hand review called correct flipped, and no other result changed. Tests check
+that each rule passes the right answer and still fails wrong ones: a ranked list with the right value
+second, a wrong digit after rounding, a final-marked query with the wrong rows, a query that errored.
+Rule 2's fallback (any query that ran) is lenient; from round 2 on, the agent marks its answering query
+and only that one is scored.
+
+**What it means:** this question set no longer separates the models. Round 2 needs harder questions.
+
+## Round 1 as first scored (strict v1)
+
 43 questions: 12 easy, 15 medium, 8 hard, 5 cant_tell, 3 injection
 
 Run on 26 Dec 2026, effort low, $0.51 for all three runs. Token counts exclude cached prompt reads; cost includes them.

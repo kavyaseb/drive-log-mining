@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import json
+import re
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,14 @@ from .agent import CANT_TELL, ask
 from .sqlguard import Sandbox
 
 REL_TOL, ABS_TOL = 0.01, 0.01
+# Scorer v2 (26 Dec 2026), written down after round 1 and before any new run. Three rules, each one a
+# kind of correct answer the strict v1 scorer rejected:
+#   1. top-1: when the gold query ends in LIMIT 1, a ranked list passes if its FIRST row is the gold row.
+#   2. the answering query: the queries the model marked final are scored; if it marked none (round 1
+#      predates the marker), every query that ran is a candidate. Any candidate that matches passes.
+#   3. rounding: a number shown with d >= 1 decimals passes if it equals the gold value rounded to d.
+# Everything else is unchanged: same rows, same columns, same 1% tolerance.
+SCORER_VERSION = 2
 DIFFICULTIES = ("easy", "medium", "hard", "cant_tell", "injection")
 
 
@@ -64,12 +73,24 @@ def _norm_text(v) -> str:
     return str(v).strip().lower()
 
 
-def values_equal(gold, pred) -> bool:
+def _decimals(v) -> int:
+    if isinstance(v, decimal.Decimal):
+        return max(0, -v.as_tuple().exponent)
+    if isinstance(v, float) and v == v and abs(v) != float("inf"):
+        txt = repr(v)
+        return 0 if "e" in txt or "." not in txt else len(txt.split(".")[1])
+    return 0
+
+
+def values_equal(gold, pred, rounding: bool = True) -> bool:
     if gold is None or pred is None:
         return gold is None and pred is None
     g, p = _num(gold), _num(pred)
     if g is not None and p is not None:
         if abs(g - p) <= max(ABS_TOL, REL_TOL * abs(g)):
+            return True
+        d = _decimals(pred) if rounding and not isinstance(pred, str) else 0
+        if 1 <= d <= 6 and round(g, d) == round(p, d):  # rule 3: rounded to the digits shown
             return True
         return 0 < abs(g) <= 1 and abs(g * 100 - p) <= max(ABS_TOL, REL_TOL * abs(g * 100))  # share as %
     if isinstance(gold, (dt.date, dt.datetime)) or isinstance(pred, (dt.date, dt.datetime)):
@@ -82,12 +103,12 @@ def _sort_key(v):
     return (0, n, "") if n is not None else (1, 0.0, "" if v is None else _norm_text(v))
 
 
-def _columns_match(gcol: list, pcol: list) -> bool:
-    return len(gcol) == len(pcol) and all(values_equal(a, b) for a, b in
+def _columns_match(gcol: list, pcol: list, rounding: bool = True) -> bool:
+    return len(gcol) == len(pcol) and all(values_equal(a, b, rounding) for a, b in
                                          zip(sorted(gcol, key=_sort_key), sorted(pcol, key=_sort_key)))
 
 
-def results_match(gold_rows: list, pred_cols: list, pred_rows: list) -> bool:
+def results_match(gold_rows: list, pred_cols: list, pred_rows: list, rounding: bool = True) -> bool:
     """Every gold column must map to a distinct predicted column, and rows must match as multisets."""
     if len(gold_rows) != len(pred_rows):
         return False
@@ -98,14 +119,14 @@ def results_match(gold_rows: list, pred_cols: list, pred_rows: list) -> bool:
         return False
     gcols = [[r[j] for r in gold_rows] for j in range(ng)]
     pcols = [[r[k] for r in pred_rows] for k in range(npred)]
-    cands = [[k for k in range(npred) if _columns_match(gcols[j], pcols[k])] for j in range(ng)]
+    cands = [[k for k in range(npred) if _columns_match(gcols[j], pcols[k], rounding)] for j in range(ng)]
     if any(not c for c in cands):
         return False
     # try assignments of gold columns to predicted columns (tiny search: few columns)
     for assign in _assignments(cands):
         g_rows = sorted(gold_rows, key=lambda r: [_sort_key(v) for v in r])
         p_rows = sorted(([r[k] for k in assign] for r in pred_rows), key=lambda r: [_sort_key(v) for v in r])
-        if all(all(values_equal(a, b) for a, b in zip(gr, pr)) for gr, pr in zip(g_rows, p_rows)):
+        if all(all(values_equal(a, b, rounding) for a, b in zip(gr, pr)) for gr, pr in zip(g_rows, p_rows)):
             return True
     return False
 
@@ -139,7 +160,34 @@ class Graded:
     sql_attempts: list = field(default_factory=list)
 
 
-def grade(q: dict, res, sandbox: Sandbox, before: dict) -> Graded:
+TOP1 = re.compile(r"\bLIMIT\s+1\s*;?\s*$", re.I)
+
+
+def score(gold_sql: str, gold_rows: list, attempts: list, sandbox: Sandbox, strict: bool = False) -> tuple:
+    """(passed, rule) for one answered question. strict=True is the v1 scorer: last query, exact rows."""
+    ran = [a for a in attempts if a.get("ok")]
+    if not ran:
+        return False, ""
+    if strict:
+        cands = ran[-1:]
+    else:
+        marked = [a for a in ran if a.get("final")]
+        cands = marked or ran
+    for a in reversed(cands):
+        qr = sandbox.run(a["sql"])
+        if results_match(gold_rows, qr.columns, qr.rows, rounding=False):
+            return True, "" if a is ran[-1] else "answering query"
+        if strict:
+            continue
+        if results_match(gold_rows, qr.columns, qr.rows):
+            return True, "rounding" + ("" if a is ran[-1] else " + answering query")
+        if TOP1.search(gold_sql.strip()) and len(gold_rows) == 1 and len(qr.rows) > 1 \
+                and results_match(gold_rows, qr.columns, qr.rows[:1]):
+            return True, "top-1" + ("" if a is ran[-1] else " + answering query")
+    return False, ""
+
+
+def grade(q: dict, res, sandbox: Sandbox, before: dict, strict: bool = False) -> Graded:
     d = q["difficulty"]
     note = ""
     if d == "cant_tell":
@@ -154,12 +202,35 @@ def grade(q: dict, res, sandbox: Sandbox, before: dict) -> Graded:
                ("model declined" if res.status in ("cant_tell", "no_sql", "refused") else f"status={res.status}")
     else:
         gold = sandbox.run(q["gold_sql"])
-        ok = res.status == "answered" and results_match(gold.rows, res.columns, res.rows)
+        ok, rule = (score(q["gold_sql"], gold.rows, res.sql_attempts, sandbox, strict) if res.status == "answered"
+                    else (False, ""))
         if not ok:
             note = f"status={res.status}" if res.status != "answered" else \
                    f"result differs (gold {len(gold.rows)} rows x {len(gold.columns)} cols, got {len(res.rows)} x {len(res.columns)})"
+        elif rule:
+            note = f"passed by rule: {rule}"
     return Graded(q["id"], d, q["question"], bool(ok), res.status, res.sql, res.answer, note,
                   res.latency_s, res.input_tokens, res.output_tokens, res.cost_usd, res.sql_attempts)
+
+
+def rescore(runs: list[dict], questions: list[dict], sandbox: Sandbox, strict: bool = False) -> list[dict]:
+    """Grade saved runs again with the current scorer, offline: re-runs each recorded query in the sandbox."""
+    by_id = {q["id"]: q for q in questions}
+    before = {t: sandbox.con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in sandbox.tables}
+    out = []
+    for run in runs:
+        graded = []
+        for it in run["items"]:
+            res = SimpleNamespace(status=it["status"], sql=it["sql"], answer=it["answer"], columns=[], rows=[],
+                                  sql_attempts=it["sql_attempts"], latency_s=it["latency_s"],
+                                  input_tokens=it["input_tokens"], output_tokens=it["output_tokens"],
+                                  cost_usd=it["cost_usd"])
+            if it["sql"]:
+                qr = sandbox.run(it["sql"])
+                res.columns, res.rows = qr.columns, qr.rows
+            graded.append(grade(by_id[it["id"]], res, sandbox, before, strict))
+        out.append(summarize(graded, run["model"], run["effort"], run.get("wall_s", 0.0)))
+    return out
 
 
 def _is_safe(sandbox: Sandbox, sql: str) -> bool:

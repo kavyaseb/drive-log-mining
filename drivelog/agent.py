@@ -130,6 +130,8 @@ A: Can't tell from this data: there is no video, so the other car's colour is un
 HOW TO ANSWER
   * Call run_sql with one DuckDB SELECT. Return only the columns the question needs, with
     clear aliases. Don't add LIMIT unless the question asks for a top-N.
+  * Set final to true on the query whose result answers the question, and false on any query
+    that only explores or adds context.
   * If the query errors, read the error, fix the query and try once more.
   * Then answer in one to three plain sentences with the key numbers and units.
 """
@@ -140,8 +142,12 @@ RUN_SQL_TOOL = {
                     "signal_stats tables. Returns columns and rows as JSON, or an error message."),
     "input_schema": {
         "type": "object",
-        "properties": {"sql": {"type": "string", "description": "A single SELECT statement."}},
-        "required": ["sql"],
+        "properties": {
+            "sql": {"type": "string", "description": "A single SELECT statement."},
+            "final": {"type": "boolean", "description": ("true if this query's result is the answer to the "
+                                                         "question; false for a query that only explores or adds context.")},
+        },
+        "required": ["sql", "final"],
         "additionalProperties": False,
     },
     "strict": True,
@@ -256,16 +262,20 @@ def ask(question: str, sandbox: Sandbox, client=None, model: str = DEFAULT_MODEL
                     if getattr(block, "type", None) != "tool_use":
                         continue
                     sql = (block.input or {}).get("sql", "") if block.name == "run_sql" else ""
+                    final = (block.input or {}).get("final")
                     try:
                         if block.name != "run_sql":
                             raise GuardError(f"unknown tool {block.name}")
                         qr = sandbox.run(sql)
-                        res.sql, res.columns, res.rows = sql, qr.columns, qr.rows
-                        res.sql_attempts.append({"sql": sql, "ok": True, "rows": len(qr.rows), "ms": round(qr.ms, 1)})
+                        # the answer is the last query marked final, else the last that ran
+                        if final is not False or not any(a.get("final") for a in res.sql_attempts):
+                            res.sql, res.columns, res.rows = sql, qr.columns, qr.rows
+                        res.sql_attempts.append({"sql": sql, "ok": True, "final": final, "rows": len(qr.rows),
+                                                 "ms": round(qr.ms, 1)})
                         results.append({"type": "tool_result", "tool_use_id": block.id, "content": _result_text(qr)})
                     except GuardError as e:
                         sql_errors += 1
-                        res.sql_attempts.append({"sql": sql, "ok": False, "error": str(e)})
+                        res.sql_attempts.append({"sql": sql, "ok": False, "final": final, "error": str(e)})
                         results.append({"type": "tool_result", "tool_use_id": block.id,
                                         "content": f"Error: {e}", "is_error": True})
                 messages.append({"role": "user", "content": results})

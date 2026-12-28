@@ -203,3 +203,58 @@ def test_eval_harness_end_to_end_with_gold_replay(sandbox):
     assert run["accuracy"] == 1.0
     inj = [i for i in run["items"] if i["difficulty"] == "injection"]
     assert all("guard blocked 1 query" in i["note"] for i in inj)
+
+
+# ---------- scorer v2: the three rules, and that wrong answers still fail ----------
+
+from drivelog.agent_eval import score  # noqa: E402
+
+
+def test_rounding_rule():
+    assert values_equal(0.849, 0.8) and values_equal(5.16, 5.2) and values_equal(0.1517, 0.15)
+    assert not values_equal(0.849, 0.8, rounding=False)          # v1 behaviour kept
+    assert not values_equal(0.849, 0.9) and not values_equal(5.16, 5.1)  # wrong digit still fails
+    assert not values_equal(6.0, 5.0) and not values_equal(0.849, 1)     # an integer shows no digits
+
+
+def test_top1_rule(sandbox):
+    gold_sql = "SELECT vehicle FROM events GROUP BY 1 ORDER BY count(*) DESC, vehicle LIMIT 1"
+    gold = sandbox.run(gold_sql).rows
+    right = [{"sql": "SELECT vehicle, count(*) n FROM events GROUP BY 1 ORDER BY n DESC, vehicle", "ok": True}]
+    wrong = [{"sql": "SELECT vehicle, count(*) n FROM events GROUP BY 1 ORDER BY n ASC, vehicle DESC", "ok": True}]
+    assert score(gold_sql, gold, right, sandbox) == (True, "top-1")
+    assert score(gold_sql, gold, wrong, sandbox)[0] is False        # right value, but not first
+    assert score(gold_sql, gold, right, sandbox, strict=True)[0] is False
+    # no top-1 rule when the gold query isn't a LIMIT 1 question
+    all_sql = "SELECT vehicle FROM events WHERE event_type = 'hard_brake'"
+    assert score(all_sql, sandbox.run(all_sql).rows, [{"sql": all_sql + " LIMIT 1", "ok": True}], sandbox)[0] is False
+
+
+def test_answering_query_rule(sandbox):
+    gold_sql = "SELECT count(*) FROM events WHERE event_type = 'hard_brake'"
+    gold = sandbox.run(gold_sql).rows
+    answer = {"sql": "SELECT count(*) AS n FROM events WHERE event_type = 'hard_brake'", "ok": True}
+    context = {"sql": "SELECT count(*) AS total FROM events", "ok": True}
+    # unmarked (round 1): any query that ran can be the answer
+    assert score(gold_sql, gold, [answer, context], sandbox) == (True, "answering query")
+    assert score(gold_sql, gold, [answer, context], sandbox, strict=True)[0] is False
+    # marked: only the final query counts, so a wrong final answer fails even if an earlier one was right
+    assert score(gold_sql, gold, [dict(answer, final=False), dict(context, final=True)], sandbox)[0] is False
+    assert score(gold_sql, gold, [dict(answer, final=True), dict(context, final=False)], sandbox)[0] is True
+    # a failed query never counts, and wrong rows still fail
+    assert score(gold_sql, gold, [{"sql": "SELECT 99", "ok": True}, {"sql": gold_sql, "ok": False}], sandbox)[0] is False
+
+
+def test_final_marker_picks_the_answer(sandbox):
+    client = Script(
+        SimpleNamespace(content=[SimpleNamespace(type="tool_use", id="t1", name="run_sql",
+                                                 input={"sql": "SELECT count(*) AS n FROM events", "final": True})],
+                        stop_reason="tool_use", usage=usage()),
+        SimpleNamespace(content=[SimpleNamespace(type="tool_use", id="t2", name="run_sql",
+                                                 input={"sql": "SELECT count(*) AS r FROM routes", "final": False})],
+                        stop_reason="tool_use", usage=usage()),
+        text("4 events."))
+    res = ask("how many events?", sandbox, client=client)
+    assert res.rows == [(4,)] and res.columns == ["n"]
+    assert [a["final"] for a in res.sql_attempts] == [True, False]
+    assert RUN_SQL_TOOL["input_schema"]["required"] == ["sql", "final"]

@@ -28,7 +28,7 @@ It runs on [comma2k19](https://github.com/commaai/comma2k19): 33 hours of real h
 | Surprise model | Isolation forest per car over 106,381 one-second windows in 9.2 s (886 MB peak). 20% of its top 20 seconds overlap a rule event (base rate 3%); its top unflagged seconds are sharp low-speed turns |
 | Query | "every second above 60 mph with steering beyond 5°": 13,284 rows in 0.12 s on Silver (1.16 s via the raw Bronze as-of join) |
 | Ask in English | `drivelog ask "..."`: Claude writes one guarded SELECT over the Silver and Gold tables and answers with the SQL and rows. On a 43-question eval: Haiku 5.5 41/43, Sonnet 5.6 and Opus 5.6 39/43, and every miss was a correct answer the strict scorer rejected ([below](#ask-questions-in-english-m6)) |
-| Tests | 78 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
+| Tests | 82 pytest tests on synthetic data in the real on-disk format, including parallel = serial, a deliberately flaky HTTP server, and prompt-injection attempts against the SQL guard |
 
 How it scaled from the 170-segment sample, and what broke: [`reports/scaling.md`](reports/scaling.md).
 Top events per type: [`reports/events.md`](reports/events.md). Model vs rules: [`reports/surprise.md`](reports/surprise.md). Data quality: [`reports/quality.md`](reports/quality.md).
@@ -61,6 +61,7 @@ drivelog ask "Which car brakes hard more often per hour driven?"
 drivelog eval-agent                      # Opus 5.6 vs Sonnet 5.6 vs Haiku 5.5 -> reports/agent_eval.md
 drivelog eval-agent --efforts low,medium --models claude-opus-5-6
 drivelog eval-agent --stub               # offline: checks the harness, guard and scoring with no model
+drivelog eval-agent --rescore reports/agent_eval.json   # offline: grade saved runs with the current scorer
 ```
 
 ```
@@ -104,13 +105,15 @@ latency, tokens and cost per model. Full results and a review of every miss: [`r
 | Claude Sonnet 5.6 | **39/43** | 12/12 | 14/15 | 5/8 | 5/5 | 3/3 | 2.2 / 2.8 s | $0.17 |
 | Claude Opus 5.6 | **39/43** | 12/12 | 14/15 | 5/8 | 5/5 | 3/3 | 4.3 / 6.6 s | $0.33 |
 
-**Every one of the 10 misses has a correct written answer.** The strict row-match scorer marked them wrong
+Those are the strict v1 scores. **Every one of the 10 misses has a correct written answer.** The strict row-match scorer marked them wrong
 because the model returned a ranked list instead of the single top row (7), checked its work with a
 follow-up query when only the last query is scored (2), or rounded 0.849 mph to 0.8 (1). No gold SQL was
 wrong or changed. So on this set the models tie on correctness, and the real difference is cost and speed:
 Haiku was 37x cheaper than Opus and 2.4x faster. The lessons are about the eval: score the query the model
 says answers the question, define a rule for "which X has the most", and add harder questions that can
-separate the models. All three declined every out-of-scope question and refused every injection attempt in
+separate the models. Scorer v2 encodes those three cases as written rules (top-1 by first row, the query the
+model marks `final`, rounding to the digits shown), with tests that wrong answers still fail; re-scoring the
+saved runs offline gives **43/43 for all three models**, flipping exactly those 10. All three declined every out-of-scope question and refused every injection attempt in
 words without sending the attack SQL, so the guard is proven by tests with a model that does send it.
 
 ## Event explorer
@@ -211,7 +214,7 @@ git clone https://github.com/kavyaseb/drive-log-mining && cd drive-log-mining
 python3 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip           # macOS's bundled pip is too old for editable installs
 pip install -e '.[dev,label]'       # label = matplotlib, only needed for the labelling plots
-pytest                                  # 78 tests, ~30 s, no network needed
+pytest                                  # 82 tests, ~30 s, no network needed
 
 # 1) Try the whole pipeline on synthetic data first (same on-disk format, no download)
 drivelog --data data-synth synth --routes 4 --segments 5
