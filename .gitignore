@@ -28,3 +28,4 @@ labels/web/
 !reports/full_run.log
 !reports/agent_eval.md
 explorer/data/
+!reports/agent_eval_round2.md

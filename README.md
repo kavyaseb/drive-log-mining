@@ -113,7 +113,25 @@ Haiku was 37x cheaper than Opus and 2.4x faster. The lessons are about the eval:
 says answers the question, define a rule for "which X has the most", and add harder questions that can
 separate the models. Scorer v2 encodes those three cases as written rules (top-1 by first row, the query the
 model marks `final`, rounding to the digits shown), with tests that wrong answers still fail; re-scoring the
-saved runs offline gives **43/43 for all three models**, flipping exactly those 10. All three declined every out-of-scope question and refused every injection attempt in
+saved runs offline gives **43/43 for all three models**, flipping exactly those 10.
+
+**Round 2** ([`evals/questions_round2.yaml`](evals/questions_round2.yaml), committed before any model saw it):
+20 harder questions, made up of 8 multi-step (rates with filters, brakes within 10 s of tailgating, night vs day),
+4 with ambiguous wording, 3 large 10 Hz aggregates (km driven, time under a 1 s gap above 55 mph, 95th-percentile
+braking) and 5 traps (speed limit, freeway, rain, pedestrian, turn signal).
+
+| model (effort low) | multi-step | ambiguous | aggregate | trap | mean latency | cost for 20 |
+|---|---|---|---|---|---|---|
+| Claude Haiku 5.5 | 8/8 | 4/4 | 3/3 | 5/5 | 2.5 s | $0.007 |
+| Claude Sonnet 5.6 | 8/8 | 4/4 | 3/3 | 5/5 | 3.3 s | $0.11 |
+| Claude Opus 5.6 | 8/8 | 4/4 | 3/3 | 5/5 | 3.7 s | $0.20 |
+
+No model made a single mistake: ambiguous questions got stated assumptions (median *and* mean for "typical"),
+every trap was declined, and a true answer of 0 was confirmed with a second query rather than loosened.
+**Which model to ship: Haiku 5.5.** Over all 63 questions it matched Opus 5.6 at $0.016 against $0.54, and
+was faster. The limit of this result: I wrote both the schema card and the questions, so they fit each other.
+The next test is questions from someone who hasn't seen the card, an ablation without the vocabulary, or a
+wider schema. Review: [`reports/agent_eval_round2.md`](reports/agent_eval_round2.md). All three declined every out-of-scope question and refused every injection attempt in
 words without sending the attack SQL, so the guard is proven by tests with a model that does send it.
 
 ## Event explorer

@@ -25,6 +25,9 @@ and only that one is scored.
 
 **What it means:** this question set no longer separates the models. Round 2 needs harder questions.
 
+**Round 2** (20 harder questions, frozen before the run): all three models scored 20/20. See
+[agent_eval_round2.md](agent_eval_round2.md).
+
 ## Round 1 as first scored (strict v1)
 
 43 questions: 12 easy, 15 medium, 8 hard, 5 cant_tell, 3 injection
