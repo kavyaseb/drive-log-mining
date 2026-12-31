@@ -1,0 +1,82 @@
+# Streaming stack for docs/streaming-design.md. About 7 GB of memory in all; give Docker Desktop 8 GB.
+# Ports are bound to 127.0.0.1 only. The replay producer runs on the host, outside Docker.
+name: drivelog-stream
+
+x-flink-env: &flink-env
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: jobmanager
+    taskmanager.numberOfTaskSlots: 2
+    parallelism.default: 4
+    jobmanager.memory.process.size: 900m
+    taskmanager.memory.process.size: 1400m
+    state.backend.type: hashmap
+    execution.checkpointing.dir: file:///checkpoints
+    execution.checkpointing.interval: 10s
+    restart-strategy.type: fixed-delay
+    restart-strategy.fixed-delay.attempts: 20
+    restart-strategy.fixed-delay.delay: 2s
+    metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v25.1.1
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=2
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092
+    ports: ["127.0.0.1:19092:19092", "127.0.0.1:9644:9644"]
+    volumes: ["redpanda:/var/lib/redpanda/data"]
+    mem_limit: 1536m
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
+      interval: 5s
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"   # local only: port bound to 127.0.0.1, no password
+    ports: ["127.0.0.1:8123:8123"]
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    mem_limit: 2g
+    cpus: 2
+    ulimits: {nofile: {soft: 262144, hard: 262144}}
+    depends_on: {redpanda: {condition: service_healthy}}
+
+  jobmanager:
+    image: flink:1.20.1-java17
+    user: root   # only to chown the checkpoint volume; the entrypoint then runs Flink as user flink
+    command: ["bash", "-c", "chown flink:flink /checkpoints && exec /docker-entrypoint.sh jobmanager"]
+    environment: *flink-env
+    ports: ["127.0.0.1:8081:8081"]
+    volumes:
+      - checkpoints:/checkpoints
+      - .:/jobs/stream:ro   # config.json and flink-job/target/drivelog-stream.jar
+    mem_limit: 1g
+    cpus: 0.5
+
+  taskmanager-1: &tm
+    image: flink:1.20.1-java17
+    user: root   # only to chown the checkpoint volume; the entrypoint then runs Flink as user flink
+    command: ["bash", "-c", "chown flink:flink /checkpoints && exec /docker-entrypoint.sh taskmanager"]
+    environment: *flink-env
+    volumes: ["checkpoints:/checkpoints"]
+    mem_limit: 1536m
+    cpus: 1.5
+    depends_on: [jobmanager]
+
+  taskmanager-2: *tm
+
+volumes:
+  redpanda:
+  clickhouse:
+  checkpoints:

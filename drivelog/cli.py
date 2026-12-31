@@ -218,6 +218,16 @@ def cmd_export_labelling(args):
     print(f"{n} candidates -> {args.out}")
 
 
+def cmd_stream_config(args):
+    from .stream import export_config
+    print(f"thresholds -> {export_config()}")
+
+
+def cmd_stream_run(args):
+    from .stream import run
+    run(_paths(args).catalog, args.cars, args.speedup, args.minutes, late_ms=args.late_ms)
+
+
 def cmd_export_explorer(args):
     from .catalog import connect
     from .explorer import export
@@ -426,6 +436,14 @@ def main(argv=None):
     xp = sub.add_parser("export-explorer"); xp.set_defaults(fn=cmd_export_explorer)
     xp.add_argument("--out", default="explorer/data")
     xp.add_argument("--agent-eval", default="reports/agent_eval.json", help="recorded agent answers to show (skipped if missing)")
+
+    sc = sub.add_parser("stream-config", help="export detect.py thresholds for the Flink job"); sc.set_defaults(fn=cmd_stream_config)
+    sr = sub.add_parser("stream-run", help="replay a simulated fleet of real drives through Redpanda, Flink, ClickHouse")
+    sr.set_defaults(fn=cmd_stream_run)
+    sr.add_argument("--cars", type=int, default=200, help="simulated cars (each replays real drives)")
+    sr.add_argument("--speedup", type=float, default=10, help="fleet clock runs this many times real time")
+    sr.add_argument("--minutes", type=float, default=10, help="wall-clock minutes to replay")
+    sr.add_argument("--late-ms", type=int, default=2000, help="watermark bound: how late a message may be")
 
     im = sub.add_parser("import-labels"); im.set_defaults(fn=cmd_import_labels)
     im.add_argument("--from", dest="src", required=True, help="answers saved by the labelling page (JSON)")

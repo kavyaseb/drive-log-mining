@@ -1,6 +1,8 @@
 # Streaming design: replaying the fleet through Kafka → Flink → ClickHouse
 
-Status: design, not built yet. Numbers below are targets and estimates. Measured numbers will replace them.
+Status: step 2 built and measured: the 20k msg/s run passed with 0 lost, 0 duplicated and 100% of events
+matching batch. See [reports/streaming.md](../reports/streaming.md). Where the build differs from this design, it's noted inline
+with **Built:**.
 
 **Read this first: the fleet is simulated.** The data is the 33.8 hours of real comma2k19 driving
 (two cars, 1,217,458 rows at 10 Hz). To make a fleet, a replay producer plays those real drives back
@@ -20,11 +22,18 @@ the car IDs are made up. Wherever the results are shown, they say so.
 
 | Stage | Choice | Why |
 |---|---|---|
-| Producer | Python, `confluent-kafka` + `orjson`, one process per CPU-ish | The Silver data and the rules already live in Python. librdkafka batches and compresses in C, so Python isn't the bottleneck until about 100k+ msg/s per process (to be measured). |
+| Producer | Python, `confluent-kafka`, one process for now | The Silver data and the rules already live in Python. librdkafka batches and compresses in C, so Python isn't the bottleneck until about 100k+ msg/s per process (to be measured). |
 | Broker | **Redpanda**, 1 node | It's the Kafka API, so clients and Flink's Kafka connector work unchanged. It's one C++ binary with no ZooKeeper or JVM, and it starts in seconds with a hard memory cap (`--memory`, `--smp`). Kafka + ZooKeeper (or KRaft) on a 16 GB laptop costs ~2 GB of JVM heap before a single message. Trade-off: one node can't show replication or broker fail-over, so the restart test shows durability on disk, not replica fail-over. |
 | Processing | **Flink 1.20, Java DataStream API** (`KeyedProcessFunction`) | See section 2. |
 | Store | **ClickHouse** | A columnar store built for high-rate inserts and fast aggregates over time series, with real-time materialized views and an HTTP interface for the app. |
 | App | Small page over ClickHouse HTTP | Later. See section 8. |
+
+**Built:** Flink doesn't write to ClickHouse directly. It writes events to the `events` topic, and ClickHouse
+reads both topics with its Kafka table engine and materialized views into the ReplacingMergeTree tables.
+That's a standard pattern and needs no custom sink. The raw 10 Hz state goes straight from the topic to
+ClickHouse, so the store doesn't depend on the Flink job being up. Each real row is serialised once at
+start-up; the producer then only prepends the car, sequence and clocks. The four values the detectors read
+keep full precision, so the stream sees exactly the numbers batch saw.
 
 Topic layout:
 - `vehicle_state`: 12 partitions, key = `car_id`, so each car's messages stay in order within one partition.
@@ -58,7 +67,7 @@ drift apart.
 Rollups (events per minute per car, mean speed) are **ClickHouse materialized views**, not Flink jobs:
 that's less Flink state, and they're exactly what the app queries.
 
-## 3. Message schema: JSON (orjson), zstd-compressed batches
+## 3. Message schema: JSON, zstd-compressed batches
 
 One message per car per 10 Hz tick, from a Silver row:
 

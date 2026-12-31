@@ -257,6 +257,31 @@ drivelog query "SELECT signal, count(*) FROM signal_stats GROUP BY 1"
 `fetch --max-segments 0` takes every segment in the chunk. If Range requests are refused, download
 the zip yourself and pass `--source /path/to/Chunk_1.zip`; the same code reads it locally.
 
+## Streaming replay at 20k msg/s
+
+A simulated fleet replaying the real drives through **Redpanda → Flink (Java) → ClickHouse**. The cars
+are simulated; every message is a real 10 Hz row. First measured run: 200 cars at 10× speed, so 20,000
+msg/s for 10 minutes. All 12,000,000 messages arrived with 0 lost, 0 duplicated and 0 sequence gaps,
+queryable in ClickHouse at p50 300 ms / p99 580 ms. Flink's streaming detectors matched batch
+`drivelog detect` on **2,319 of 2,319 events (100%)**, with identical severities. Results:
+[reports/streaming.md](reports/streaming.md). Design: [docs/streaming-design.md](docs/streaming-design.md).
+
+**Make it run** (needs Docker Desktop running with 8 GB of memory; no Java needed):
+
+```bash
+pip install -e '.[stream]' && make stream-up   # builds the Flink job in a container, starts the stack
+```
+
+```bash
+make stream-20k                                  # 10 min at 20k msg/s; `make stream-smoke` is 2k msg/s for 1 min
+```
+
+```bash
+open reports/stream/                             # one .md + .json per run; `make stream-down` stops it
+```
+
+Dashboards while it runs: Flink at http://127.0.0.1:8081, ClickHouse SQL at http://127.0.0.1:8123/play.
+
 ## Project layout
 
 ```

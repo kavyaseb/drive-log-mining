@@ -29,3 +29,7 @@ labels/web/
 !reports/agent_eval.md
 explorer/data/
 !reports/agent_eval_round2.md
+!reports/stream/
+!reports/streaming.md
+streaming/flink-job/target/
+streaming/config.json
